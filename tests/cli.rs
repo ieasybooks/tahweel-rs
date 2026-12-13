@@ -862,14 +862,21 @@ async fn checkpoints_resume_completed_pages_and_separate_languages() {
         let failed = run(invoke("ar")).await;
         assert_eq!(failed.status.code(), Some(3), "{}", stderr(&failed));
         assert!(!dir.path().join("book.txt").exists());
-        assert_eq!(fs::read_dir(&checkpoints).unwrap().count(), 1);
+        let journals = || {
+            fs::read_dir(&checkpoints)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+                .count()
+        };
+        assert_eq!(journals(), 1);
         success(&run(invoke(language)).await);
         assert_outputs(dir.path(), "book", 2, "\n\nPAGE_SEPARATOR\n\n");
         assert_round_trips(&server, if language == "ar" { 3 } else { 4 }).await;
         if language != "ar" {
             success(&run(invoke("ar")).await);
         }
-        assert_eq!(fs::read_dir(&checkpoints).unwrap().count(), 0);
+        assert_eq!(journals(), 0);
     }
 }
 

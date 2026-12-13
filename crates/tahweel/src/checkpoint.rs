@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -12,7 +13,49 @@ use crate::{Error, PageOptions, Result};
 #[derive(Debug, Clone)]
 pub(crate) struct Checkpoint {
     path: PathBuf,
-    access: Arc<Mutex<()>>,
+    owner: Arc<tempfile::NamedTempFile>,
+}
+
+const RUN_PREFIX: &str = ".tahweel-run-";
+const RUN_SUFFIX_LEN: usize = 16;
+
+/// Each producer keeps one locked file alive for all of its documents.
+/// A crash releases the lock, making any unfinished claims resumable.
+#[derive(Default)]
+pub(crate) struct Run(Mutex<Option<Arc<tempfile::NamedTempFile>>>);
+
+impl Run {
+    fn owner(&self, directory: &Path) -> std::io::Result<Arc<tempfile::NamedTempFile>> {
+        let mut owner = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(file) = owner.as_ref() {
+            return Ok(file.clone());
+        }
+        let file = Arc::new(
+            tempfile::Builder::new()
+                .prefix(RUN_PREFIX)
+                .rand_bytes(RUN_SUFFIX_LEN)
+                .tempfile_in(directory)?,
+        );
+        file.as_file().lock()?;
+        *owner = Some(file.clone());
+        Ok(file)
+    }
+}
+
+// This file must stay in place across journal creation and removal. Locking
+// the journal itself would leave waiters holding a handle to an unlinked file.
+fn transaction(directory: &Path) -> std::io::Result<File> {
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(".lock"))?;
+    file.lock()?;
+    Ok(file)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -30,16 +73,20 @@ impl Checkpoint {
         options: &PageOptions,
         label: &str,
         pages: usize,
-        access: &Arc<Mutex<()>>,
+        access: &Run,
     ) -> Result<(Self, BTreeMap<usize, String>)> {
         let key = checkpoint_key(input, options, label)?;
-        // Repeated inputs can open this file while another occurrence appends a record.
-        let _guard = access
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let path = directory.join(format!("{key}.jsonl"));
-        std::fs::create_dir_all(directory)
+        let claims = directory.join(format!("{key}.claims"));
+        fs::create_dir_all(directory)
             .map_err(|source| Error::io(format!("creating {}", directory.display()), source))?;
+        let _guard =
+            transaction(directory).map_err(|source| Error::io("locking checkpoints", source))?;
+        let owner = access
+            .owner(directory)
+            .map_err(|source| Error::io("starting checkpoint run", source))?;
+        claim(directory, &claims, &owner)
+            .map_err(|source| Error::io("claiming checkpoint", source))?;
         let loaded = load(&path, pages).map_err(|source| {
             Error::io(format!("reading checkpoint {}", path.display()), source)
         })?;
@@ -51,13 +98,7 @@ impl Checkpoint {
             })?;
             BTreeMap::new()
         };
-        Ok((
-            Self {
-                path,
-                access: access.clone(),
-            },
-            texts,
-        ))
+        Ok((Self { path, owner }, texts))
     }
 
     pub(crate) async fn append(&self, page: usize, text: &str) -> Result<()> {
@@ -84,14 +125,27 @@ impl Checkpoint {
     }
 
     pub(crate) fn remove(&self) -> Result<()> {
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => Ok(()),
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(Error::io(
+        let retire = || -> std::io::Result<()> {
+            let directory = self.path.parent().unwrap();
+            let _guard = transaction(directory)?;
+            let claims = self.path.with_extension("claims");
+            let mine = claims.join(self.owner.path().file_name().unwrap());
+            if mine.try_exists()? {
+                fs::remove_file(mine)?;
+            }
+            // Only a later opener may reclaim an interrupted owner's claim.
+            if claims.try_exists()? && fs::read_dir(&claims)?.next().is_none() {
+                fs::remove_dir(&claims)?;
+                fs::remove_file(&self.path)?;
+            }
+            Ok(())
+        };
+        retire().map_err(|source| {
+            Error::io(
                 format!("removing checkpoint {}", self.path.display()),
                 source,
-            )),
-        }
+            )
+        })
     }
 
     async fn update(
@@ -101,10 +155,8 @@ impl Checkpoint {
     ) -> Result<()> {
         let checkpoint = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _guard = checkpoint
-                .access
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _guard = transaction(checkpoint.path.parent().unwrap())
+                .map_err(|source| Error::io("locking checkpoints", source))?;
             operation(&checkpoint.path)
         })
         .await
@@ -113,6 +165,47 @@ impl Checkpoint {
             source,
         })?
     }
+}
+
+fn claim(directory: &Path, claims: &Path, owner: &tempfile::NamedTempFile) -> std::io::Result<()> {
+    fs::create_dir_all(claims)?;
+    let mine = claims.join(owner.path().file_name().unwrap());
+    // Repeated inputs in the same run share their original claim. Only a
+    // fresh run can take over from an interrupted one.
+    if mine.try_exists()? {
+        return Ok(());
+    }
+    for entry in fs::read_dir(claims)? {
+        let entry = entry?;
+        let id = entry.file_name();
+        if !id
+            .to_str()
+            .and_then(|s| s.strip_prefix(RUN_PREFIX))
+            .is_some_and(|s| {
+                s.len() == RUN_SUFFIX_LEN && s.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+        {
+            continue;
+        }
+        let path = directory.join(&id);
+        match File::options().read(true).write(true).open(&path) {
+            Ok(file) => {
+                if file.try_lock().is_err() {
+                    continue;
+                }
+                if let Err(error) = fs::remove_file(path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(error);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        fs::remove_file(entry.path())?;
+    }
+    File::create_new(mine)?;
+    Ok(())
 }
 
 fn checkpoint_key(input: &Path, options: &PageOptions, label: &str) -> Result<String> {
@@ -184,13 +277,64 @@ fn load(path: &Path, pages: usize) -> std::io::Result<Option<BTreeMap<usize, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn successful_run_preserves_a_process_interrupted_before_it_finishes() {
+        const CHILD: &str = "TAHWEEL_INTERRUPTED_CHECKPOINT_CHILD";
+        let root;
+        let parent = std::env::var_os(CHILD);
+        let directory = if let Some(path) = &parent {
+            Path::new(path)
+        } else {
+            root = tempfile::tempdir().unwrap();
+            root.path()
+        };
+        let input = directory.join("input.png");
+        let open = || {
+            Checkpoint::open(
+                directory,
+                &input,
+                &PageOptions::default(),
+                "fake",
+                2,
+                &Run::default(),
+            )
+            .unwrap()
+        };
+        if parent.is_some() {
+            let (checkpoint, resumed) = open();
+            assert_eq!(resumed[&1], "first");
+            checkpoint.append(2, "second").await.unwrap();
+            // Exit without running destructors, leaving an abandoned claim.
+            std::process::exit(0);
+        }
+        fs::write(&input, b"source").unwrap();
+        let (checkpoint, _) = open();
+        checkpoint.append(1, "first").await.unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("checkpoint::tests::successful_run_preserves_a_process_interrupted_before_it_finishes")
+            .env(CHILD, directory)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        checkpoint.remove().unwrap();
+        let (resumed, texts) = open();
+        assert_eq!(
+            texts,
+            BTreeMap::from([(1, "first".into()), (2, "second".into())])
+        );
+        resumed.remove().unwrap();
+        assert!(!resumed.path.exists());
+    }
+
     #[tokio::test]
     async fn appending_after_a_missing_final_newline_preserves_both_pages() {
         let root = tempfile::tempdir().unwrap();
         let input = root.path().join("input.png");
         std::fs::write(&input, b"source").unwrap();
         let directory = root.path().join("checkpoints");
-        let access = Arc::default();
+        let access = Run::default();
         let open = || {
             Checkpoint::open(
                 &directory,
@@ -221,7 +365,7 @@ mod tests {
         let input = root.path().join("input.png");
         std::fs::write(&input, b"source").unwrap();
         let options = PageOptions::default();
-        let access = Arc::default();
+        let access = Run::default();
         let directory = root.path().join("cp");
         let open = || Checkpoint::open(&directory, &input, &options, "fake", 2, &access);
         let (checkpoint, _) = open().unwrap();
@@ -241,15 +385,15 @@ mod tests {
         std::fs::write(&input, b"source").unwrap();
         let directory = root.path().join("cp");
         let options = PageOptions::default();
-        let access = Arc::default();
+        let access = Run::default();
         let (checkpoint, _) =
             Checkpoint::open(&directory, &input, &options, "fake", 1, &access).unwrap();
-        let guard = access.lock().unwrap();
+        let guard = transaction(&directory).unwrap();
         // Model a record whose write has not finished yet. Opening another occurrence must
         // wait for it, rather than treating the partial record as a corrupt checkpoint.
         std::fs::write(&checkpoint.path, b"{\"page\":1,\"text\":").unwrap();
         let (send, receive) = std::sync::mpsc::channel();
-        let shared = access.clone();
+        let shared = Run::default();
         let reader = std::thread::spawn(move || {
             let result = Checkpoint::open(&directory, &input, &options, "fake", 1, &shared);
             send.send(result).unwrap();
@@ -275,7 +419,7 @@ mod tests {
         std::fs::write(&input, b"source bytes").unwrap();
         let checkpoints = root.path().join("cp");
         let options = PageOptions::default();
-        let access = Arc::default();
+        let access = Run::default();
         let (original, _) =
             Checkpoint::open(&checkpoints, &input, &options, "drive:ar", 2, &access).unwrap();
         original.append(2, "second\npage").await.unwrap();
@@ -338,7 +482,7 @@ mod tests {
         let input = root.path().join("input.png");
         std::fs::write(&input, b"source").unwrap();
         let options = PageOptions::default();
-        let access = Arc::default();
+        let access = Run::default();
         let directory = root.path().join("cp");
         let (checkpoint, _) =
             Checkpoint::open(&directory, &input, &options, "fake", 2, &access).unwrap();

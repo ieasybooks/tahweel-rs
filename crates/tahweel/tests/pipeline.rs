@@ -134,6 +134,13 @@ fn images(root: &Path, count: u32) -> Vec<Input> {
         .collect()
 }
 
+fn journals(directory: &Path) -> impl Iterator<Item = std::path::PathBuf> {
+    fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+}
+
 fn memory_pipeline(fake: Arc<Fake>) -> tahweel::TahweelBuilder {
     Tahweel::builder(fake).output(OutputWriter::new().formats([]))
 }
@@ -204,7 +211,7 @@ async fn failed_document_keeps_its_checkpoint_and_other_documents_finish() {
     ));
     assert!(!out.join("002.txt").exists());
     assert_eq!(fs::read_dir(out).unwrap().count(), 4);
-    assert_eq!(fs::read_dir(checkpoints).unwrap().count(), 1);
+    assert_eq!(journals(&checkpoints).count(), 1);
 }
 
 #[tokio::test]
@@ -525,7 +532,7 @@ async fn complete_checkpoints_retry_outputs_without_recognizing_again() {
     assert_eq!(first.failures(), 1);
     assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
     assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
-    assert_eq!(fs::read_dir(&cp).unwrap().count(), 1);
+    assert_eq!(journals(&cp).count(), 1);
     let resumed = AtomicUsize::new(0);
     let second = Tahweel::builder(fake.clone())
         .checkpoints(&cp)
@@ -546,7 +553,7 @@ async fn complete_checkpoints_retry_outputs_without_recognizing_again() {
         fs::read(out.join("000.txt")).unwrap(),
         b"text\0with a control"
     );
-    assert_eq!(fs::read_dir(cp).unwrap().count(), 0);
+    assert_eq!(journals(&cp).count(), 0);
 }
 
 #[tokio::test]
@@ -731,7 +738,7 @@ async fn repeated_inputs_keep_a_shared_checkpoint_until_every_copy_finishes() {
     assert_eq!(first.documents[0].document.id, "000");
     assert_eq!(first.documents[1].document.id, "000-2");
     assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
-    assert_eq!(fs::read_dir(&cp).unwrap().count(), 1);
+    assert_eq!(journals(&cp).count(), 1);
     let resumed = Arc::new(Fake::new(2));
     let second = memory_pipeline(resumed.clone())
         .checkpoints(&cp)
@@ -747,7 +754,7 @@ async fn repeated_inputs_keep_a_shared_checkpoint_until_every_copy_finishes() {
             .all(|document| matches!(document.status, DocumentStatus::Converted { .. }))
     );
     assert_eq!(resumed.starts.load(Ordering::SeqCst), 0);
-    assert_eq!(fs::read_dir(cp).unwrap().count(), 0);
+    assert_eq!(journals(&cp).count(), 0);
 }
 
 #[tokio::test]
@@ -814,7 +821,7 @@ async fn a_failed_pdf_retains_completed_pages_and_resume_recognizes_only_missing
     assert_eq!(first.failures(), 1);
     assert_eq!(failing.starts.load(Ordering::SeqCst), 3);
     assert!(!out.join("book.txt").exists());
-    let checkpoint = fs::read_dir(&cp).unwrap().next().unwrap().unwrap().path();
+    let checkpoint = journals(&cp).next().unwrap();
     let text = fs::read_to_string(&checkpoint).unwrap();
     assert_eq!(text.lines().count(), 2);
     assert!(text.contains("\"page\":1"));
@@ -838,7 +845,7 @@ async fn a_failed_pdf_retains_completed_pages_and_resume_recognizes_only_missing
     assert_eq!(report.failures(), 0);
     assert_eq!(resumed.load(Ordering::SeqCst), 2);
     assert_eq!(successful.starts.load(Ordering::SeqCst), 4);
-    assert_eq!(fs::read_dir(cp).unwrap().count(), 0);
+    assert_eq!(journals(&cp).count(), 0);
     assert!(out.join("book.txt").is_file());
 }
 
@@ -867,7 +874,7 @@ async fn corrupt_checkpoints_are_replaced_and_configuration_changes_do_not_resum
         .run([Input::from(&path)], &NoProgress)
         .await
         .unwrap();
-    let checkpoint = fs::read_dir(&cp).unwrap().next().unwrap().unwrap().path();
+    let checkpoint = journals(&cp).next().unwrap();
     fs::write(
         &checkpoint,
         "{\"page\":1,\"text\":\"wrong cached value\"}\n{incomplete",
@@ -942,7 +949,7 @@ async fn cancelling_a_pdf_saves_active_pages_for_resume() {
     ));
     assert_eq!(fake.starts.load(Ordering::SeqCst), 3);
     assert_eq!(fake.completed.load(Ordering::SeqCst), 3);
-    let checkpoint = fs::read_dir(&cp).unwrap().next().unwrap().unwrap().path();
+    let checkpoint = journals(&cp).next().unwrap();
     assert_eq!(fs::read_to_string(checkpoint).unwrap().lines().count(), 3);
     let next = Arc::new(Fake::new(3));
     let resumed = memory_pipeline(next.clone())
@@ -959,7 +966,7 @@ async fn cancelling_a_pdf_saves_active_pages_for_resume() {
         panic!("not converted")
     };
     assert_eq!(pages.len(), 30);
-    assert_eq!(fs::read_dir(cp).unwrap().count(), 0);
+    assert_eq!(journals(&cp).count(), 0);
 }
 
 #[tokio::test]
@@ -1300,11 +1307,72 @@ async fn fatal_later_input_preserves_completed_memory_only_pages_for_resume() {
     assert_eq!(outputs, &Vec::<std::path::PathBuf>::new());
     assert_eq!(retry.starts.load(Ordering::SeqCst), 0);
     // The failed second image still has its own empty checkpoint.
-    assert!(
-        fs::read_dir(checkpoints)
-            .unwrap()
-            .all(|entry| entry.unwrap().metadata().unwrap().len() == 0)
-    );
+    assert!(journals(&checkpoints).all(|path| path.metadata().unwrap().len() == 0));
+}
+
+#[tokio::test]
+async fn overlapping_run_completion_preserves_another_runs_resumed_pages() {
+    let Some(library) = pdfium_library() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.pdf");
+    pdf(&path, &[20, 21, 22]);
+    let checkpoints = dir.path().join("checkpoints");
+    let pipeline = |fake| {
+        let mut options = PageOptions::default();
+        options.dpi = 72;
+        memory_pipeline(fake)
+            .pdfium_library(&library)
+            .page_options(options)
+            .checkpoints(&checkpoints)
+    };
+    let seed = pipeline(Arc::new(Fake {
+        fail_width: Some(21),
+        ..Fake::new(1)
+    }))
+    .build()
+    .run([Input::from(&path)], &NoProgress)
+    .await
+    .unwrap();
+    assert_eq!(seed.failures(), 1);
+
+    let slow = Arc::new(Fake {
+        gate: Some(Semaphore::new(0)),
+        ..Fake::new(1)
+    });
+    let token = CancellationToken::new();
+    let gated = pipeline(slow.clone())
+        .cancellation_token(token.clone())
+        .build();
+    let input = Input::from(&path);
+    let active = tokio::spawn(async move { gated.run([input], &NoProgress).await });
+    slow.wait_for_starts(1).await;
+
+    let fast = pipeline(Arc::new(Fake::new(1))).build();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        fast.run([Input::from(&path)], &NoProgress),
+    )
+    .await;
+    token.cancel();
+    slow.gate.as_ref().unwrap().add_permits(1);
+    assert!(active.await.unwrap().unwrap().cancelled);
+    assert_eq!(result.unwrap().unwrap().failures(), 0);
+    assert_eq!(slow.seen.lock().unwrap()[0].width, 21);
+
+    let retry = Arc::new(Fake::new(1));
+    let report = pipeline(retry.clone())
+        .build()
+        .run([Input::from(&path)], &NoProgress)
+        .await
+        .unwrap();
+    assert_eq!(report.failures(), 0);
+    assert_eq!(retry.starts.load(Ordering::SeqCst), 0);
+    let DocumentStatus::Converted { pages, .. } = &report.documents[0].status else {
+        panic!("the interrupted run could not resume");
+    };
+    assert_eq!(pages, &["page width 20", "page width 21", "page width 22"]);
 }
 
 #[tokio::test]
@@ -1316,12 +1384,7 @@ async fn memory_only_pages_survive_checkpoint_cleanup_errors() {
         .build()
         .run(images(dir.path(), 1), &|event| {
             if matches!(event, Event::DocumentFinished { .. }) {
-                let path = fs::read_dir(&checkpoints)
-                    .unwrap()
-                    .next()
-                    .unwrap()
-                    .unwrap()
-                    .path();
+                let path = journals(&checkpoints).next().unwrap();
                 fs::remove_file(&path).unwrap();
                 fs::create_dir(path).unwrap();
             }
