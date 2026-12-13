@@ -251,23 +251,21 @@ fn decode_separator(value: &str) -> String {
 }
 
 impl Drive {
-    pub(crate) fn input_files(&self) -> anyhow::Result<Vec<PathBuf>> {
-        Ok(match &self.credentials {
-            Credentials::ServiceAccounts(paths) => paths.clone(),
-            Credentials::OAuth(Some(path)) => vec![path.clone()],
-            Credentials::OAuth(None) => vec![oauth::default_token_path()?],
-        })
-    }
-
     /// Load credentials and get the first token before any input is rendered.
-    pub(crate) async fn recognizer(&self, ui: &Ui) -> anyhow::Result<DriveRecognizer> {
+    pub(crate) async fn recognizer(
+        &self,
+        ui: &Ui,
+    ) -> anyhow::Result<(DriveRecognizer, Vec<PathBuf>)> {
         match &self.credentials {
             Credentials::ServiceAccounts(paths) => {
                 let keys = paths
                     .iter()
                     .map(ServiceAccountKey::from_file)
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(DriveRecognizer::new(self.config(DriveAuth::ServiceAccounts(keys))).await?)
+                Ok((
+                    DriveRecognizer::new(self.config(DriveAuth::ServiceAccounts(keys))).await?,
+                    paths.clone(),
+                ))
             }
             Credentials::OAuth(path) => {
                 let path = match path {
@@ -284,13 +282,16 @@ impl Drive {
                     Err(error) => return Err(error.into()),
                 };
                 match DriveRecognizer::new(self.config(DriveAuth::OAuth(token))).await {
-                    Ok(recognizer) => Ok(recognizer),
+                    Ok(recognizer) => Ok((recognizer, vec![path])),
                     Err(DriveError::Authentication(_) | DriveError::CredentialsRejected)
                         if saved =>
                     {
                         ui.line("Google rejected the saved sign-in; sign in again.");
                         let token = self.sign_in(&path, ui).await?;
-                        Ok(DriveRecognizer::new(self.config(DriveAuth::OAuth(token))).await?)
+                        Ok((
+                            DriveRecognizer::new(self.config(DriveAuth::OAuth(token))).await?,
+                            vec![path],
+                        ))
                     }
                     Err(error) => Err(error.into()),
                 }
