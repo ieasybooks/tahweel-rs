@@ -76,7 +76,9 @@ impl Layout {
                         .file_name()
                         .unwrap_or_else(|| "root".as_ref())
                         .to_string_lossy();
-                    destination.push(unique_name(&name, |name| names.insert(name.to_lowercase())));
+                    destination.push(unique_name(&name, 255, |name| {
+                        names.insert(name.to_lowercase())
+                    }));
                 }
                 Some((path.clone(), destination))
             })
@@ -144,7 +146,7 @@ impl Layout {
         let dir = normalize_dir(dir)?;
         let writer = &self.writer;
         let files = |name: &str| writer.outputs(&dir, name);
-        let name = unique_name(name, |candidate| {
+        let name = unique_name(name, writer.stem_limit(), |candidate| {
             !self.names.contains(&path_key(&dir.join(candidate)))
                 && files(candidate).iter().all(|path| self.is_free(path))
         });
@@ -161,13 +163,39 @@ impl Layout {
     }
 }
 
-/// Returns `name` when `claim` accepts it, otherwise the first of `name-2`, `name-3`, …
-/// that it accepts.
-pub(crate) fn unique_name(name: &str, mut claim: impl FnMut(&str) -> bool) -> String {
-    let mut candidate = name.to_owned();
+/// Leave room for extensions and numeric suffixes without cutting a Unicode character.
+pub(super) fn fit_name(name: &str, limit: usize) -> std::borrow::Cow<'_, str> {
+    use sha2::{Digest, Sha256};
+
+    #[cfg(not(windows))]
+    let end = |n| name.floor_char_boundary(n);
+    #[cfg(windows)]
+    let end = |n| {
+        let mut units = 0;
+        name.char_indices()
+            .find_map(|(index, ch)| {
+                units += ch.len_utf16();
+                (units > n).then_some(index)
+            })
+            .unwrap_or(name.len())
+    };
+    if end(limit) == name.len() {
+        return name.into();
+    }
+    let hash = Sha256::digest(name.as_bytes());
+    let suffix = format!(
+        "-{:016x}",
+        u64::from_be_bytes(hash.first_chunk().copied().unwrap())
+    );
+    format!("{}{suffix}", &name[..end(limit - suffix.len())]).into()
+}
+
+fn unique_name(name: &str, limit: usize, mut claim: impl FnMut(&str) -> bool) -> String {
+    let mut candidate = fit_name(name, limit).into_owned();
     let mut suffix = 2;
     while !claim(&candidate) {
-        candidate = format!("{name}-{suffix}");
+        let tail = format!("-{suffix}");
+        candidate = format!("{}{tail}", fit_name(name, limit - tail.len()));
         suffix += 1;
     }
     candidate

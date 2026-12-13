@@ -114,8 +114,20 @@ impl OutputWriter {
         }
     }
 
+    fn stem_limit(&self) -> usize {
+        let extension = self
+            .formats
+            .iter()
+            .map(|format| 1 + format.extension().len())
+            .max()
+            .unwrap_or(0);
+        255 - extension
+    }
+
     /// Every destination for `name`, in format order.
+    /// Overlong stems retain a digest of the full name to distinguish matching prefixes.
     pub fn outputs(&self, dir: &Path, name: &str) -> Vec<PathBuf> {
+        let name = layout::fit_name(name, self.stem_limit());
         self.formats
             .iter()
             .map(|format| dir.join(format!("{name}.{format}")))

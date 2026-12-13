@@ -1142,3 +1142,37 @@ async fn invisible_rgb_does_not_change_resized_text() {
     let seen = fake.seen.lock().unwrap();
     assert_eq!(seen[0], seen[1]);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn long_stems_fit_all_extensions_and_collision_suffixes_on_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::new(1));
+    let pipeline = Tahweel::builder(fake.clone()).skip_existing(true).build();
+    for stem in ["a".repeat(251), format!("{}x", "ك".repeat(125))] {
+        let path = dir.path().join(format!("{stem}.png"));
+        image(&path, 18, 9);
+        let inputs = [Input::from(&path), Input::from(&path)];
+        let report = pipeline.run(inputs.clone(), &NoProgress).await.unwrap();
+        assert_eq!(report.failures(), 0, "{report:?}");
+        for doc in &report.documents {
+            let DocumentStatus::Converted { outputs, .. } = &doc.status else {
+                panic!("missing document")
+            };
+            assert_eq!(outputs.len(), 3);
+            assert!(outputs.iter().all(|path| path.is_file()));
+        }
+        assert_ne!(
+            report.documents[0].document.id,
+            report.documents[1].document.id
+        );
+        let retry = pipeline.run(inputs, &NoProgress).await.unwrap();
+        assert!(
+            retry
+                .documents
+                .iter()
+                .all(|doc| matches!(doc.status, DocumentStatus::Skipped))
+        );
+    }
+    assert_eq!(fake.starts.load(Ordering::SeqCst), 4);
+}
