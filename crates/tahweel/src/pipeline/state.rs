@@ -170,8 +170,12 @@ pub(super) fn plan(
     mode: &OutputMode,
     writer: &OutputWriter,
     skip: bool,
-) -> (Vec<DocumentState>, Vec<FailedInput>) {
+    reserved_inputs: &[std::path::PathBuf],
+) -> Result<(Vec<DocumentState>, Vec<FailedInput>)> {
     let mut layout = Layout::new(mode.clone(), writer.clone(), inputs);
+    for file in reserved_inputs {
+        layout.reserve_input(file)?;
+    }
     let mut failed_inputs = Vec::new();
     let mut discovered = Vec::new();
     for (index, input) in inputs.iter().enumerate() {
@@ -230,7 +234,7 @@ pub(super) fn plan(
             state.remaining.fetch_add(1, Ordering::Relaxed);
         }
     }
-    (states, failed_inputs)
+    Ok((states, failed_inputs))
 }
 
 fn recognizer_unavailable(error: &(dyn std::error::Error + 'static)) -> bool {

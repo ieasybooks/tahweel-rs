@@ -28,6 +28,7 @@ pub struct Tahweel {
     pdfium_library: Option<PathBuf>,
     recursive: bool,
     skip_existing: bool,
+    reserved_inputs: Vec<PathBuf>,
     checkpoints: Option<PathBuf>,
     checkpoint_label: String,
     cancellation: CancellationToken,
@@ -55,6 +56,14 @@ pub struct TahweelBuilder {
 }
 
 impl TahweelBuilder {
+    /// The CLI's auxiliary input files must never become output destinations.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reserve_input_files(mut self, paths: Vec<PathBuf>) -> Self {
+        self.pipeline.reserved_inputs = paths;
+        self
+    }
+
     /// Selects output formats and the TXT separator. Defaults to all formats.
     #[must_use]
     pub fn output(mut self, writer: OutputWriter) -> Self {
@@ -202,6 +211,7 @@ impl Tahweel {
                 pdfium_library: None,
                 recursive: false,
                 skip_existing: false,
+                reserved_inputs: Vec::new(),
                 checkpoints: None,
                 checkpoint_label: String::new(),
                 cancellation: CancellationToken::new(),
@@ -357,13 +367,21 @@ impl Tahweel {
         let writer = self.output.clone();
         let recursive = self.recursive;
         let skip_existing = self.skip_existing;
+        let reserved_inputs = self.reserved_inputs.clone();
         tokio::task::spawn_blocking(move || {
-            state::plan(&inputs, recursive, &mode, &writer, skip_existing)
+            state::plan(
+                &inputs,
+                recursive,
+                &mode,
+                &writer,
+                skip_existing,
+                &reserved_inputs,
+            )
         })
         .await
         .map_err(|source| Error::Task {
             context: "planning inputs".into(),
             source,
-        })
+        })?
     }
 }

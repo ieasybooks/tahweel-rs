@@ -98,6 +98,7 @@ async fn start(run: Run, ui: &Ui, cancellation: CancellationToken) -> anyhow::Re
         result = run.drive.recognizer(ui) => result.context("setting up Google Drive")?,
     };
     let mut builder = Tahweel::builder(recognizer)
+        .reserve_input_files(run.drive.input_files()?)
         .output(run.output)
         .output_mode(run.output_mode)
         .page_options(run.pages)
