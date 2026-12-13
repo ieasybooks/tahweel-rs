@@ -3,8 +3,8 @@ idiomatic_version_file_enable_tools = ["rust"]
 
 [tools]
 actionlint = "1.7.12"
-cargo-binstall = "1.26.1"
-cargo-deny = "0.20.2"
-"cargo:cargo-about" = "0.9.2"
-typos = "1.51.1"
-usage = "7.1.2"
+cargo-binstall = "1.30.0"
+cargo-deny = "0.22.3"
+"cargo:cargo-about" = "0.9.3"
+typos = "1.53.0"
+usage = "7.6.0"

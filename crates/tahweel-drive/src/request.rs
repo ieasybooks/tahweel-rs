@@ -61,9 +61,7 @@ pub(crate) async fn send(request: RequestBuilder) -> Result<Bytes, DriveError> {
     if status.is_success() {
         return Ok(bytes);
     }
-    let detail = serde_json::from_slice::<Envelope>(&bytes)
-        .map(|v| v.error)
-        .unwrap_or_default();
+    let detail = serde_json::from_slice::<Envelope>(&bytes).map_or_default(|v| v.error);
     Err(DriveError::Status {
         status: status.as_u16(),
         reasons: detail.errors.into_iter().map(|v| v.reason).collect(),
