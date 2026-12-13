@@ -281,7 +281,7 @@ impl Tahweel {
                 }
                 finished = tasks.join_next(), if !tasks.is_empty() => {
                     let result = match finished {
-                        Some(Ok(page)) => states[page.document].recognized(page, &self.planning.output, progress).await,
+                        Some(Ok(page)) => states[page.document].recognized(page, progress).await,
                         Some(Err(source)) => Err(Error::Task { context: "recognizing a page".into(), source }),
                         None => Ok(()),
                     };
@@ -318,7 +318,7 @@ impl Tahweel {
                 checkpoint,
             } => {
                 states[document]
-                    .started(pages, texts, checkpoint, &self.planning.output, progress)
+                    .started(pages, texts, checkpoint, progress)
                     .await;
             }
             Message::Page {

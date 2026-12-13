@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Context;
-use tahweel::{Event, Tahweel};
+use tahweel::Event;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
@@ -93,20 +93,18 @@ async fn start(run: Run, ui: &Ui, cancellation: CancellationToken) -> anyhow::Re
         .context("could not locate the user cache directory for checkpoints")?
         .join("tahweel/checkpoints");
     // During setup no page has been sent, so cancellation can stop immediately.
-    let (recognizer, input_files) = tokio::select! {
+    let builder = tokio::select! {
         biased;
         () = cancellation.cancelled() => return Ok(ExitCode::from(EXIT_INTERRUPTED)),
-        result = run.drive.recognizer(ui) => result.context("setting up Google Drive")?,
+        result = run.drive.builder(ui) => result.context("setting up Google Drive")?,
     };
-    let mut builder = Tahweel::builder(recognizer)
-        .reserve_input_files(input_files)
+    let mut builder = builder
         .output(run.output)
         .output_mode(run.output_mode)
         .page_options(run.pages)
         .recursive(run.recursive)
         .skip_existing(run.skip_existing)
         .checkpoints(checkpoints)
-        .checkpoint_label(run.checkpoint_label)
         .cancellation_token(cancellation.clone());
     if let Some(path) = run.pdfium {
         builder = builder.pdfium_library(path);

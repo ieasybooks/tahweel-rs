@@ -31,7 +31,7 @@ impl Settings {
     }
 
     fn discover(self, inputs: &[Input]) -> Result<(Vec<DocumentState>, Vec<FailedInput>)> {
-        let mut layout = Layout::new(self.output_mode.clone(), self.output.clone(), inputs);
+        let mut layout = Layout::new(self.output_mode.clone(), self.output, inputs);
         for file in &self.reserved_inputs {
             layout.reserve_input(file)?;
         }
@@ -66,7 +66,7 @@ impl Settings {
             let state = match reservation {
                 Ok((source, dir)) => {
                     let target = layout.assign(&document, dir);
-                    let skip = self.skip_existing && target.exists(&self.output);
+                    let skip = self.skip_existing && target.exists();
                     let remaining = copies.entry(source).or_default().clone();
                     if !skip {
                         remaining.fetch_add(1, Ordering::Relaxed);

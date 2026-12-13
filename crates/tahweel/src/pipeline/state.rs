@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::checkpoint::Checkpoint;
 use crate::output::Target;
-use crate::{BoxError, Document, Error, Event, OutputWriter, Progress, Recognition, Result};
+use crate::{BoxError, Document, Error, Event, Progress, Recognition, Result};
 
 use super::{DocumentReport, DocumentStatus};
 
@@ -69,7 +69,6 @@ impl DocumentState {
         pages: usize,
         texts: BTreeMap<usize, String>,
         checkpoint: Option<Checkpoint>,
-        writer: &OutputWriter,
         progress: &dyn Progress,
     ) {
         self.total = Some(pages);
@@ -80,7 +79,7 @@ impl DocumentState {
             pages,
             resumed: self.texts.len(),
         });
-        self.finish_if_ready(writer, progress).await;
+        self.finish_if_ready(progress).await;
     }
 
     pub(super) fn fail(&mut self, error: Error, progress: &dyn Progress) {
@@ -99,7 +98,6 @@ impl DocumentState {
     pub(super) async fn recognized(
         &mut self,
         page: FinishedPage,
-        writer: &OutputWriter,
         progress: &dyn Progress,
     ) -> Result<()> {
         let Some(result) = page.result else {
@@ -133,11 +131,11 @@ impl DocumentState {
             document: self.document.clone(),
             page: page.page,
         });
-        self.finish_if_ready(writer, progress).await;
+        self.finish_if_ready(progress).await;
         Ok(())
     }
 
-    async fn finish_if_ready(&mut self, writer: &OutputWriter, progress: &dyn Progress) {
+    async fn finish_if_ready(&mut self, progress: &dyn Progress) {
         if self.status.is_some() || self.total != Some(self.texts.len()) {
             return;
         }
@@ -145,23 +143,7 @@ impl DocumentState {
             return;
         };
         let pages: Vec<_> = std::mem::take(&mut self.texts).into_values().collect();
-        let writer = writer.clone();
-        let written = tokio::task::spawn_blocking(move || {
-            let staged = writer.stage(&target.dir, &target.name, &pages)?;
-            Ok::<_, Error>((pages, staged))
-        })
-        .await
-        .map_err(|source| Error::Task {
-            context: "writing outputs".into(),
-            source,
-        })
-        // A detached blocking worker may finish staging, but only the live run
-        // may replace destinations. No suspension point during publication.
-        .and_then(|result| {
-            let (pages, staged) = result?;
-            Ok((pages, staged.publish()?))
-        });
-        match written {
+        match target.write(pages).await {
             Ok((pages, outputs)) => {
                 if !outputs.is_empty()
                     && let Err(error) = self.retire_checkpoint()

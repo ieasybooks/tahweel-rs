@@ -1,61 +1,23 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use sha2::{Digest, Sha256};
 
 use crate::{Error, PageOptions, Result};
 
+mod ownership;
+pub(crate) use ownership::Run;
+use ownership::transaction;
+
 #[derive(Debug, Clone)]
 pub(crate) struct Checkpoint {
     path: PathBuf,
     owner: Arc<tempfile::NamedTempFile>,
-}
-
-const RUN_PREFIX: &str = ".tahweel-run-";
-const RUN_SUFFIX_LEN: usize = 16;
-
-/// Each producer keeps one locked file alive for all of its documents.
-/// A crash releases the lock, making any unfinished claims resumable.
-#[derive(Default)]
-pub(crate) struct Run(Mutex<Option<Arc<tempfile::NamedTempFile>>>);
-
-impl Run {
-    fn owner(&self, directory: &Path) -> std::io::Result<Arc<tempfile::NamedTempFile>> {
-        let mut owner = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(file) = owner.as_ref() {
-            return Ok(file.clone());
-        }
-        let file = Arc::new(
-            tempfile::Builder::new()
-                .prefix(RUN_PREFIX)
-                .rand_bytes(RUN_SUFFIX_LEN)
-                .tempfile_in(directory)?,
-        );
-        file.as_file().lock()?;
-        *owner = Some(file.clone());
-        Ok(file)
-    }
-}
-
-// This file must stay in place across journal creation and removal. Locking
-// the journal itself would leave waiters holding a handle to an unlinked file.
-fn transaction(directory: &Path) -> std::io::Result<File> {
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(directory.join(".lock"))?;
-    file.lock()?;
-    Ok(file)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -77,7 +39,6 @@ impl Checkpoint {
     ) -> Result<(Self, BTreeMap<usize, String>)> {
         let key = checkpoint_key(input, options, label)?;
         let path = directory.join(format!("{key}.jsonl"));
-        let claims = directory.join(format!("{key}.claims"));
         fs::create_dir_all(directory)
             .map_err(|source| Error::io(format!("creating {}", directory.display()), source))?;
         let _guard =
@@ -85,20 +46,23 @@ impl Checkpoint {
         let owner = access
             .owner(directory)
             .map_err(|source| Error::io("starting checkpoint run", source))?;
-        claim(directory, &claims, &owner)
+        let checkpoint = Self { path, owner };
+        checkpoint
+            .claim()
             .map_err(|source| Error::io("claiming checkpoint", source))?;
-        let loaded = load(&path, pages).map_err(|source| {
+        let path = &checkpoint.path;
+        let loaded = load(path, pages).map_err(|source| {
             Error::io(format!("reading checkpoint {}", path.display()), source)
         })?;
         let texts = if let Some(texts) = loaded {
             texts
         } else {
-            std::fs::File::create(&path).map_err(|source| {
+            std::fs::File::create(path).map_err(|source| {
                 Error::io(format!("creating checkpoint {}", path.display()), source)
             })?;
             BTreeMap::new()
         };
-        Ok((Self { path, owner }, texts))
+        Ok((checkpoint, texts))
     }
 
     pub(crate) async fn append(&self, page: usize, text: &str) -> Result<()> {
@@ -108,104 +72,31 @@ impl Checkpoint {
                 source: source.into(),
             })?;
         record.push(b'\n');
-        self.update("appending a checkpoint page", move |path| {
+        let checkpoint = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = transaction(checkpoint.directory())
+                .map_err(|source| Error::io("locking checkpoints", source))?;
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(path)
+                .open(&checkpoint.path)
                 .and_then(|mut file| file.write_all(&record))
                 .map_err(|source| {
                     Error::io(
-                        format!("writing page {page} to checkpoint {}", path.display()),
+                        format!(
+                            "writing page {page} to checkpoint {}",
+                            checkpoint.path.display()
+                        ),
                         source,
                     )
                 })
         })
         .await
-    }
-
-    pub(crate) fn remove(&self) -> Result<()> {
-        let retire = || -> std::io::Result<()> {
-            let directory = self.path.parent().unwrap();
-            let _guard = transaction(directory)?;
-            let claims = self.path.with_extension("claims");
-            let mine = claims.join(self.owner.path().file_name().unwrap());
-            if mine.try_exists()? {
-                fs::remove_file(mine)?;
-            }
-            // Only a later opener may reclaim an interrupted owner's claim.
-            if claims.try_exists()? && fs::read_dir(&claims)?.next().is_none() {
-                fs::remove_dir(&claims)?;
-                fs::remove_file(&self.path)?;
-            }
-            Ok(())
-        };
-        retire().map_err(|source| {
-            Error::io(
-                format!("removing checkpoint {}", self.path.display()),
-                source,
-            )
-        })
-    }
-
-    async fn update(
-        &self,
-        context: &'static str,
-        operation: impl FnOnce(&Path) -> Result<()> + Send + 'static,
-    ) -> Result<()> {
-        let checkpoint = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _guard = transaction(checkpoint.path.parent().unwrap())
-                .map_err(|source| Error::io("locking checkpoints", source))?;
-            operation(&checkpoint.path)
-        })
-        .await
         .map_err(|source| Error::Task {
-            context: context.into(),
+            context: "appending a checkpoint page".into(),
             source,
         })?
     }
-}
-
-fn claim(directory: &Path, claims: &Path, owner: &tempfile::NamedTempFile) -> std::io::Result<()> {
-    fs::create_dir_all(claims)?;
-    let mine = claims.join(owner.path().file_name().unwrap());
-    // Repeated inputs in the same run share their original claim. Only a
-    // fresh run can take over from an interrupted one.
-    if mine.try_exists()? {
-        return Ok(());
-    }
-    for entry in fs::read_dir(claims)? {
-        let entry = entry?;
-        let id = entry.file_name();
-        if !id
-            .to_str()
-            .and_then(|s| s.strip_prefix(RUN_PREFIX))
-            .is_some_and(|s| {
-                s.len() == RUN_SUFFIX_LEN && s.bytes().all(|b| b.is_ascii_alphanumeric())
-            })
-        {
-            continue;
-        }
-        let path = directory.join(&id);
-        match File::options().read(true).write(true).open(&path) {
-            Ok(file) => {
-                if file.try_lock().is_err() {
-                    continue;
-                }
-                if let Err(error) = fs::remove_file(path)
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(error);
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        fs::remove_file(entry.path())?;
-    }
-    File::create_new(mine)?;
-    Ok(())
 }
 
 fn checkpoint_key(input: &Path, options: &PageOptions, label: &str) -> Result<String> {
