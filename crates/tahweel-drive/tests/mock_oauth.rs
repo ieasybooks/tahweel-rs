@@ -531,3 +531,46 @@ async fn consumed_authorization_code_stops_when_its_retry_is_rejected() {
     assert!(!cfg.token_path.exists());
     assert_eq!(exchange.await.unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn failed_refresh_save_is_retried_before_reusing_the_rotated_token() {
+    let server = MockServer::start().await;
+    no_leftovers(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("token.json");
+    let mut token = OAuthToken::new("old", "original", Duration::from_secs(3600)).unwrap();
+    token.save(&token_path).unwrap();
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(token_response("new", Some("rotated")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/upload/drive/v3/files"))
+        .and(header("authorization", "Bearer old"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&server)
+        .await;
+    drive(&server).await;
+    let r = DriveRecognizer::new(drive_config(&server, token))
+        .await
+        .unwrap();
+
+    // Make the atomic replacement fail even if this test runs as root.
+    std::fs::remove_file(&token_path).unwrap();
+    std::fs::create_dir(&token_path).unwrap();
+    assert!(matches!(
+        r.recognize_page(&page()).await,
+        Err(DriveError::Io { .. })
+    ));
+    std::fs::remove_dir(&token_path).unwrap();
+
+    assert_eq!(r.recognize_page(&page()).await.unwrap().text, "text");
+    let saved = OAuthToken::load(token_path).expect("rotated token must have been saved");
+    assert_eq!(
+        serde_json::to_value(saved).unwrap()["refresh_token"],
+        "rotated"
+    );
+}
