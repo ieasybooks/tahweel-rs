@@ -1,5 +1,7 @@
 //! OAuth flow tests use loopback callbacks and a local token endpoint; no browser is opened.
 
+#[path = "support/leftover.rs"]
+mod leftover;
 #[path = "support/transport.rs"]
 mod transport;
 
@@ -457,9 +459,10 @@ async fn oauth_startup_cleans_leftovers_with_the_signed_in_account() {
     Mock::given(method("GET"))
         .and(path("/drive/v3/files"))
         .and(header("authorization", "Bearer cached"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({"files": [{"id": "old"}]})),
-        )
+        .respond_with(|request: &Request| {
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"files": [leftover::leftover(request,"old")]}))
+        })
         .expect(1)
         .mount(&server)
         .await;

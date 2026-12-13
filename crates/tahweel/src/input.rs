@@ -47,19 +47,33 @@ impl Input {
             let context = |source| Error::io(format!("reading {}", directory.display()), source);
             for entry in fs::read_dir(&directory).map_err(context)? {
                 let entry = entry.map_err(context)?;
-                let kind = entry.file_type().map_err(context)?;
+                let file_type = entry.file_type().map_err(context)?;
                 let path = entry.path();
-                if recursive && kind.is_dir() {
+                if recursive && file_type.is_dir() {
                     if let Some(excluded) = &excluded
                         && dunce::canonicalize(&path).map_err(context)? == *excluded
                     {
                         continue;
                     }
                     directories.push(path);
-                } else if let Some(kind) = extension_kind(&path)
-                    && path.is_file()
-                {
-                    documents.push(Document::new(&path, kind));
+                } else if let Some(kind) = extension_kind(&path) {
+                    let is_file = if file_type.is_symlink() {
+                        match fs::metadata(&path) {
+                            Ok(target) => target.is_file(),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                            Err(error) => {
+                                return Err(Error::io(
+                                    format!("reading {}", path.display()),
+                                    error,
+                                ));
+                            }
+                        }
+                    } else {
+                        file_type.is_file()
+                    };
+                    if is_file {
+                        documents.push(Document::new(&path, kind));
+                    }
                 }
             }
         }

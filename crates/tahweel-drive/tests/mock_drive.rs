@@ -1,6 +1,9 @@
 //! Google Drive integration tests. All requests stay on local mock servers.
 
 mod common;
+#[path = "support/leftover.rs"]
+mod leftover;
+use leftover::leftover;
 #[path = "support/transport.rs"]
 mod transport;
 
@@ -89,10 +92,10 @@ async fn uploads_related_multipart_exports_cleans_and_deletes() {
     let metadata: serde_json::Value =
         serde_json::from_slice(&upload.body[prefix.len()..end]).unwrap();
     assert_eq!(metadata["mimeType"], "application/vnd.google-apps.document");
-    assert_eq!(
-        metadata["appProperties"],
-        serde_json::json!({"tahweel": "ocr"})
-    );
+    assert_eq!(metadata["appProperties"]["tahweel"], "ocr");
+    let owner = metadata["appProperties"]["tahweelOwner"].as_str().unwrap();
+    assert_eq!(owner.len(), 32);
+    assert!(owner.bytes().all(|b| b.is_ascii_hexdigit()));
     assert!(metadata["name"].as_str().unwrap().starts_with("tahweel-"));
     let body = &upload.body[end + separator.len()..];
     assert!(body.starts_with(&image.data));
@@ -1060,7 +1063,10 @@ async fn startup_cleanup_filters_old_tagged_files_and_follows_all_pages() {
     let _capture = logs.capture_debug();
     Mock::given(method("GET"))
         .and(path("/drive/v3/files"))
-        .and(query_param("fields", "nextPageToken,files(id)"))
+        .and(query_param(
+            "fields",
+            "nextPageToken,incompleteSearch,files(id,name,appProperties)",
+        ))
         .and(header("authorization", "Bearer access"))
         .respond_with(|request: &Request| {
             let page = request
@@ -1069,10 +1075,14 @@ async fn startup_cleanup_filters_old_tagged_files_and_follows_all_pages() {
                 .find(|(key, _)| key == "pageToken");
             let body = match page.as_ref().map(|(_, value)| value.as_ref()) {
                 None => {
-                    serde_json::json!({"files": [{"id": "old-one"}], "nextPageToken": "second"})
+                    serde_json::json!({"files": [
+                      leftover(request, "old-one"),
+                      {"id": "legacy", "appProperties": {"tahweel":"ocr"}},
+                      {"id": "foreign", "appProperties": {"tahweel":"ocr", "tahweelOwner":"other"}}
+                    ], "nextPageToken": "second"})
                 }
                 Some("second") => serde_json::json!({"files": [], "nextPageToken": "third"}),
-                Some("third") => serde_json::json!({"files": [{"id": "old-two"}]}),
+                Some("third") => serde_json::json!({"files": [leftover(request, "old-two")]}),
                 other => panic!("unexpected page token: {other:?}"),
             };
             ResponseTemplate::new(200).set_body_json(body)
@@ -1110,9 +1120,12 @@ async fn startup_cleanup_filters_old_tagged_files_and_follows_all_pages() {
         .collect();
     assert_eq!(queries.len(), 3);
     assert!(queries.iter().all(|query| query == &queries[0]));
+    assert_eq!(requests.iter().filter(|r| r.method == "DELETE").count(), 2);
+    assert!(queries[0].starts_with("appProperties has { key='tahweel' and value='ocr' }"));
     let cutoff = queries[0]
-        .strip_prefix("appProperties has { key='tahweel' and value='ocr' } and createdTime < '")
+        .split_once(" and createdTime < '")
         .unwrap()
+        .1
         .strip_suffix("' and trashed = false")
         .unwrap();
     let cutoff = OffsetDateTime::parse(cutoff, &Rfc3339).unwrap();
@@ -1140,10 +1153,11 @@ async fn startup_cleans_each_account_with_its_own_token() {
         Mock::given(method("GET"))
             .and(path("/drive/v3/files"))
             .and(header("authorization", format!("Bearer account-{index}")))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"files": [{"id": format!("old-{index}")}]})),
-            )
+            .respond_with(move |request: &Request| {
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"files": [leftover(request, &format!("old-{index}"))]}),
+                )
+            })
             .expect(1)
             .mount(&server)
             .await;
@@ -1198,9 +1212,10 @@ async fn cleanup_delete_failures_warn_and_continue_to_other_files_and_pages() {
     let _capture = logs.capture_debug();
     Mock::given(method("GET"))
         .and(path("/drive/v3/files"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "files": [{"id": "failed"}, {"id": "already-gone"}, {"id": "retry"}]
-        })))
+        .respond_with(|request: &Request| {
+            let files = ["failed", "already-gone", "retry"].map(|id| leftover(request, id));
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"files":files}))
+        })
         .expect(1)
         .mount(&server)
         .await;
@@ -1289,6 +1304,7 @@ async fn closed_connections_and_truncated_bodies_are_retried_for_every_operation
             failure.clone(),
             transport::response(200, r#"{"files":[]}"#),
             failure.clone(),
+            transport::response(200, r#"{"files":[]}"#),
             transport::response(200, r#"{"id":"doc"}"#),
             failure.clone(),
             transport::response(200, "نص"),
@@ -1318,7 +1334,8 @@ async fn closed_connections_and_truncated_bodies_are_retried_for_every_operation
         assert_eq!(
             methods,
             [
-                "POST", "POST", "GET", "GET", "POST", "POST", "GET", "GET", "DELETE", "DELETE"
+                "POST", "POST", "GET", "GET", "POST", "GET", "POST", "GET", "GET", "DELETE",
+                "DELETE"
             ]
         );
     }
@@ -1496,4 +1513,253 @@ async fn partial_token_response_does_not_reject_the_credentials() {
         .await;
     let result = DriveRecognizer::new(config(&server, &["one"])).await;
     assert!(matches!(result, Err(DriveError::InvalidResponse(_))));
+}
+
+#[tokio::test]
+async fn truncated_rate_limit_body_keeps_its_retry_budget_and_delay() {
+    let (base, server) = transport::server(vec![
+        transport::response(
+            200,
+            r#"{"access_token":"access","expires_in":3600,"token_type":"Bearer"}"#,
+        ),
+        transport::response(200, r#"{"files":[]}"#),
+        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{".to_vec(),
+        transport::response(200, r#"{"id":"doc"}"#),
+        transport::response(200, "recognized text"),
+        transport::response(204, ""),
+    ])
+    .await;
+    let unused = MockServer::start().await;
+    let mut cfg = config(&unused, &["one"]);
+    cfg.api_base.clone_from(&base);
+    cfg.upload_base = format!("{base}/upload");
+    cfg.token_url = format!("{base}/token");
+    cfg.max_attempts = 1;
+    let recognizer = DriveRecognizer::new(cfg).await.unwrap();
+
+    let started = Instant::now();
+    let result = recognizer.recognize_page(&page()).await.unwrap();
+    assert_eq!(result.text, "recognized text");
+    assert!(started.elapsed() >= Duration::from_millis(990));
+    assert_eq!(
+        server
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with("POST /upload/"))
+            .count(),
+        2
+    );
+}
+
+fn upload_metadata(request: &Request) -> serde_json::Value {
+    let start = request
+        .body
+        .windows(4)
+        .position(|b| b == b"\r\n\r\n")
+        .unwrap()
+        + 4;
+    let json = &request.body[start..];
+    let end = json.windows(2).position(|b| b == b"\r\n").unwrap();
+    serde_json::from_slice(&json[..end]).unwrap()
+}
+
+#[tokio::test]
+async fn startup_cleanup_never_deletes_a_live_upload() {
+    let server = MockServer::start().await;
+    no_leftovers(&server).await;
+    tokens(&server).await;
+    let in_export = Arc::new(Notify::new());
+    let signal = in_export.clone();
+    Mock::given(method("POST"))
+        .and(path("/upload/drive/v3/files"))
+        .respond_with(uploaded())
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/drive/v3/files/doc/export"))
+        .respond_with(move |_: &Request| {
+            signal.notify_one();
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(30))
+        })
+        .mount(&server)
+        .await;
+    let deleted = Arc::new(Notify::new());
+    let notify = deleted.clone();
+    Mock::given(method("DELETE"))
+        .and(path("/drive/v3/files/doc"))
+        .respond_with(move |_: &Request| {
+            notify.notify_one();
+            ResponseTemplate::new(204)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let cfg = config(&server, &["one"]);
+    let first = DriveRecognizer::new(cfg.clone()).await.unwrap();
+    let active = tokio::spawn(async move { first.recognize_page(&page()).await });
+    tokio::time::timeout(Duration::from_secs(4), in_export.notified())
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let mut file = upload_metadata(
+        requests
+            .iter()
+            .find(|r| r.url.path() == "/upload/drive/v3/files")
+            .unwrap(),
+    );
+    file["id"] = serde_json::json!("doc");
+
+    // Model a suspended client whose upload has crossed the one-hour cutoff.
+    Mock::given(method("GET"))
+        .and(path("/drive/v3/files"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"files": [file]})),
+        )
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let _second = DriveRecognizer::new(cfg).await.unwrap();
+    let initial = server.received_requests().await.unwrap();
+    active.abort();
+    assert!(active.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(4), deleted.notified())
+        .await
+        .unwrap();
+    assert!(
+        !initial.iter().any(|r| r.method == "DELETE"),
+        "startup deleted another live client's file"
+    );
+}
+
+#[tokio::test]
+async fn lost_upload_response_recovers_the_committed_file_even_at_quota() {
+    for attempts in [2, 1] {
+        let server = MockServer::start().await;
+        tokens(&server).await;
+        let remote = Arc::new(Mutex::new(None::<serde_json::Value>));
+        let stored = remote.clone();
+        Mock::given(method("POST"))
+            .and(path("/upload/drive/v3/files"))
+            .respond_with(move |request: &Request| {
+                let mut slot = stored.lock().unwrap();
+                if slot.is_some() {
+                    return failure(403, "storageQuotaExceeded");
+                }
+                let mut file = upload_metadata(request);
+                file["id"] = serde_json::json!("doc");
+                *slot = Some(file);
+                uploaded().set_delay(Duration::from_secs(3))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .respond_with(move |request: &Request| {
+                let query = request.url.query_pairs().find(|(k, _)| k == "q").unwrap().1;
+                let files = match &*remote.lock().unwrap() {
+                    Some(file) if !query.contains("createdTime") => {
+                        let name = file["name"].as_str().unwrap();
+                        assert!(query.contains(&format!("name = '{name}'")));
+                        let mut unrelated = file.clone();
+                        unrelated["id"] = serde_json::json!("unrelated");
+                        unrelated["name"] = serde_json::json!("another-page");
+                        serde_json::json!([unrelated, file])
+                    }
+                    _ => serde_json::json!([]),
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"files":files}))
+            })
+            .mount(&server)
+            .await;
+        export_and_delete(&server).await;
+        let mut cfg = config(&server, &["one"]);
+        cfg.max_attempts = attempts;
+        cfg.request_timeout = Duration::from_millis(500);
+        let client = DriveRecognizer::new(cfg).await.unwrap();
+        assert_eq!(
+            client.recognize_page(&page()).await.unwrap().text,
+            "نص\nعربي"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/upload/drive/v3/files")
+                .count(),
+            1
+        );
+        let deleted: Vec<_> = requests
+            .iter()
+            .filter(|r| r.method == "DELETE")
+            .map(|r| r.url.path())
+            .collect();
+        assert_eq!(deleted, ["/drive/v3/files/doc"]);
+    }
+}
+
+#[tokio::test]
+async fn incomplete_search_cannot_authorize_repeating_a_create() {
+    let server = MockServer::start().await;
+    tokens(&server).await;
+    no_leftovers(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/upload/drive/v3/files"))
+        .respond_with(failure(503, "backendError"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/drive/v3/files"))
+        .and(|r: &Request| {
+            r.url
+                .query_pairs()
+                .any(|(k, v)| k == "q" && v.contains("name ="))
+        })
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"files":[], "incompleteSearch":true})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = DriveRecognizer::new(config(&server, &["one"]))
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.recognize_page(&page()).await,
+        Err(DriveError::InvalidResponse(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_rate_limited_upload_can_refresh_again_on_its_next_attempt() {
+    let server = MockServer::start().await;
+    no_leftovers(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(token("access", 3600))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let calls = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/upload/drive/v3/files"))
+        .respond_with(
+            move |_: &Request| match calls.fetch_add(1, Ordering::SeqCst) {
+                0 | 2 => ResponseTemplate::new(401),
+                1 => failure(429, "rateLimitExceeded"),
+                _ => uploaded(),
+            },
+        )
+        .expect(4)
+        .mount(&server)
+        .await;
+    export_and_delete(&server).await;
+    let client = DriveRecognizer::new(config(&server, &["one"]))
+        .await
+        .unwrap();
+    client.recognize_page(&page()).await.unwrap();
 }

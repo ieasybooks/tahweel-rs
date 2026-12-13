@@ -138,7 +138,7 @@ Replace the path with your extracted directory. The bundled PDFium needs macOS 1
 
 ## Resuming, cancelling and leftovers
 
-The CLI saves each completed page in `tahweel/checkpoints` inside the user cache directory. This is `$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches` on macOS, and `%LOCALAPPDATA%` on Windows. Checkpoints contain recognized text and are separate from final outputs. Rerun the same command after an interruption or failed page to reuse completed pages. A checkpoint is removed once its document's requested outputs have been written successfully.
+The CLI saves each completed page in `tahweel/checkpoints` inside the user cache directory. This is `$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches` on macOS, and `%LOCALAPPDATA%` on Windows. Checkpoints contain recognized text and are separate from final outputs. Rerun the same command after an interruption or failed page to reuse completed pages. When runs overlap, they share completed pages. Tahweel removes the checkpoint after every run using it has finished writing its outputs. If one run stops early, a later run can resume those pages even if the other run succeeded. A small lock file stays in the cache to coordinate access across processes. It contains no recognized text.
 
 Checkpoint matching uses the input's canonical path, file size and modification time, page preparation settings, recognizer name and language. Moving or modifying the input, changing `--dpi`, or choosing another recognizer or language starts a new checkpoint. A release that changes page preparation defaults also changes the match. Input contents are not hashed. Changing output formats, the TXT separator or output directory does not invalidate saved page text; neither does changing the Drive account or concurrency. Corrupt checkpoint records cause that checkpoint to be restarted. Delete the cache's `tahweel/checkpoints` directory while no run is active to discard saved page text.
 
@@ -146,7 +146,7 @@ Press Ctrl-C once to stop starting new pages and wait for running pages to finis
 
 A page failure fails its document; failed OCR does not produce a partial final document with a missing or blank replacement page. Other documents continue unless the problem affects the whole run, such as an unusable recognizer. Successful pages remain available in the checkpoint. A failure does not remove outputs left by an earlier run, so omit `--skip-existing` when intentionally replacing those results.
 
-Every uploaded Drive document is scheduled for deletion after export, including when export fails. Failed deletions are logged. A lost response, forced exit or network failure can leave a temporary document behind. At startup, tahweel attempts to delete files tagged by this app that are older than one hour in each selected account. It leaves newer and untagged files alone; cleanup failures are logged without preventing OCR.
+Every uploaded Drive document is scheduled for deletion after export, including when export fails. Failed deletions are logged. If an upload response is lost, tahweel checks the same account for the randomly named, tagged upload before creating another document. A forced exit, a network failure or a delay before the document appears in Drive's file list can still leave a temporary document behind. Each recognizer reserves a random owner tag by locking a reusable file under `tahweel/drive-owners` in your user cache. At startup it can remove temporary documents over an hour old that belong to any idle tag it has locked in this cache. Other active clients keep their tags locked through cleanup. Documents created by older versions or with a different cache are left alone. An unavailable cache or a startup cleanup failure is logged and OCR continues.
 
 ## Speed and accuracy
 
@@ -328,7 +328,7 @@ An ordinary recognition error fails its document. Return a boxed `tahweel::Error
 - DOCX uses Ruby's line merging and content-based alignment, with right-to-left marking added for Arabic. Python's Arabic-Indic digit conversion and `--docx-remove-newlines` option are not carried over. Text stays at Ruby's 10 points.
 - A failed page fails its document and is reported; it is not silently omitted or replaced with blank text. Python already failed a document on an OCR error, but returned a successful process exit code. Ruby could omit failed page renders and silently swallow file failures. This CLI returns code 3 when some inputs or documents fail, and saves completed pages for resuming.
 - PDFium replaces Poppler. The defaults are grayscale PNG at 200 DPI, compared with Python's color JPEG at 200 DPI and Ruby's PNG at 150 DPI. Standalone images are capped at a 2,339-pixel long edge, and prepared page images at 2 MB with a JPEG fallback.
-- The OCR language defaults to an explicit hint (`ocrLanguage=ar`); use `-l auto` to let Drive detect it as both originals did. Page concurrency is bounded per account across the run. Temporary Drive documents are cleaned up after export failures too, with a startup pass for tagged leftovers older than an hour; the originals had no such startup cleanup.
+- The OCR language defaults to an explicit hint (`ocrLanguage=ar`); use `-l auto` to let Drive detect it as both originals did. Page concurrency is bounded per account across the run. Temporary Drive documents are cleaned up after export failures too, with a startup pass for this owner's tagged leftovers older than an hour; the originals had no such startup cleanup.
 
 ## Development
 
@@ -346,7 +346,7 @@ Ordinary Drive tests use local mock servers and need no credentials. Tests requi
 TAHWEEL_TEST_PDFIUM=/path/to/libpdfium.so cargo test --workspace --locked
 ```
 
-Real Drive tests are ignored by default. Set `TAHWEEL_TEST_SERVICE_ACCOUNT` to a service-account JSON file and run them explicitly. They make real requests, delete the test uploads and also run startup cleanup of older tagged files in that account.
+Real Drive tests are ignored by default. Set `TAHWEEL_TEST_SERVICE_ACCOUNT` to a service-account JSON file and run them explicitly. They make real requests, delete the test uploads and also run startup cleanup of this owner's older tagged files in that account.
 
 ```sh
 TAHWEEL_TEST_SERVICE_ACCOUNT=/path/to/key.json cargo test -p tahweel-drive --locked --test real_drive -- --ignored --nocapture --test-threads=1

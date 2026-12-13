@@ -147,17 +147,24 @@ impl DocumentState {
         let pages: Vec<_> = std::mem::take(&mut self.texts).into_values().collect();
         let writer = writer.clone();
         let written = tokio::task::spawn_blocking(move || {
-            let outputs = writer.write(&target.dir, &target.name, &pages)?;
-            Ok::<_, Error>((pages, outputs))
+            let staged = writer.stage(&target.dir, &target.name, &pages)?;
+            Ok::<_, Error>((pages, staged))
         })
-        .await;
+        .await
+        .map_err(|source| Error::Task {
+            context: "writing outputs".into(),
+            source,
+        })
+        // A detached blocking worker may finish staging, but only the live run
+        // may replace destinations. No suspension point during publication.
+        .and_then(|result| {
+            let (pages, staged) = result?;
+            Ok((pages, staged.publish()?))
+        });
         match written {
-            Ok(Ok((pages, outputs))) => {
-                // Repeated inputs share a checkpoint. Delete it once every occurrence has
-                // written its outputs; failed or cancelled occurrences keep their saved pages.
-                if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
-                    && let Some(checkpoint) = &self.checkpoint
-                    && let Err(error) = checkpoint.remove().await
+            Ok((pages, outputs)) => {
+                if !outputs.is_empty()
+                    && let Err(error) = self.retire_checkpoint()
                 {
                     self.fail(error, progress);
                     return;
@@ -169,21 +176,29 @@ impl DocumentState {
                 });
                 self.status = Some(DocumentStatus::Converted { pages, outputs });
             }
-            Ok(Err(error)) => self.fail(error, progress),
-            Err(source) => self.fail(
-                Error::Task {
-                    context: "writing outputs".into(),
-                    source,
-                },
-                progress,
-            ),
+            Err(error) => self.fail(error, progress),
         }
     }
 
-    pub(super) fn into_report(self) -> DocumentReport {
+    fn retire_checkpoint(&self) -> Result<()> {
+        if let Some(checkpoint) = &self.checkpoint
+            && self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            checkpoint.remove()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn into_report(mut self) -> DocumentReport {
+        let status = self.status.take().unwrap_or(DocumentStatus::Cancelled);
+        // For memory-only conversions, the report is the first durable handoff.
+        if matches!(&status, DocumentStatus::Converted { outputs, .. } if outputs.is_empty()) {
+            // Cleanup cannot undo a completed handoff or discard its only copy.
+            let _ = self.retire_checkpoint();
+        }
         DocumentReport {
             document: self.document,
-            status: self.status.unwrap_or(DocumentStatus::Cancelled),
+            status,
         }
     }
 }
