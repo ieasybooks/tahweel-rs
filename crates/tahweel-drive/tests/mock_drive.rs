@@ -1484,3 +1484,16 @@ async fn disabling_an_account_releases_uploads_waiting_for_its_retry_after() {
     assert!(matches!(a, Err(DriveError::NoAccounts)));
     assert!(matches!(b, Err(DriveError::NoAccounts)));
 }
+
+#[tokio::test]
+async fn partial_token_response_does_not_reject_the_credentials() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(206).set_body_string("{"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let result = DriveRecognizer::new(config(&server, &["one"])).await;
+    assert!(matches!(result, Err(DriveError::InvalidResponse(_))));
+}

@@ -157,7 +157,7 @@ pub(crate) async fn token_request(
             Ok(bytes) => return Ok(bytes),
             Err(error) => match retry.delay(&error) {
                 Some(delay) => tokio::time::sleep_until(retry_deadline(delay)?).await,
-                None if !error.is_retryable() => {
+                None if matches!(error, DriveError::Status { .. }) && !error.is_retryable() => {
                     return Err(DriveError::Authentication(Box::new(error)));
                 }
                 None => return Err(error),
