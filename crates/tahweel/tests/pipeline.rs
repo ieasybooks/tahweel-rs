@@ -1110,3 +1110,35 @@ fn output_and_checkpoint_writes_progress_with_one_blocking_thread() {
     assert_eq!(report.failures(), 0);
     assert!(dir.path().join("007.txt").is_file());
 }
+
+#[tokio::test]
+async fn invisible_rgb_does_not_change_resized_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = [0, 255].map(|hidden| {
+        let path = dir.path().join(format!("text-{hidden}.png"));
+        image::RgbaImage::from_fn(4, 2, |x, _| {
+            if x % 2 == 0 {
+                image::Rgba([0, 0, 0, 255])
+            } else {
+                image::Rgba([hidden, hidden, hidden, 0])
+            }
+        })
+        .save(&path)
+        .unwrap();
+        Input::from(path)
+    });
+    let mut options = PageOptions::default();
+    options.max_long_edge = Some(2);
+    let mut fake = Fake::new(1);
+    fake.capture = true;
+    let fake = Arc::new(fake);
+    let report = memory_pipeline(fake.clone())
+        .page_options(options)
+        .build()
+        .run(inputs, &NoProgress)
+        .await
+        .unwrap();
+    assert_eq!(report.failures(), 0);
+    let seen = fake.seen.lock().unwrap();
+    assert_eq!(seen[0], seen[1]);
+}

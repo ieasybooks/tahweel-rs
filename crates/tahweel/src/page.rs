@@ -81,13 +81,13 @@ pub(crate) fn read_image(
     options: &PageOptions,
     limit: Option<usize>,
 ) -> Result<PageImage> {
-    let mut image = decode_image(path, image::Limits::default())?;
+    let mut image = on_white(decode_image(path, image::Limits::default())?);
     if let Some(edge) = options.max_long_edge
         && image.width().max(image.height()) > edge
     {
         image = image.resize(edge, edge, FilterType::Triangle);
     }
-    encode(image, options, limit)
+    encode_opaque(image, options, limit)
 }
 
 fn decode_image(path: &Path, mut limits: image::Limits) -> Result<DynamicImage> {
@@ -111,17 +111,30 @@ fn decode_image(path: &Path, mut limits: image::Limits) -> Result<DynamicImage> 
     Ok(image)
 }
 
-pub(crate) fn encode(
-    mut image: DynamicImage,
-    options: &PageOptions,
-    limit: Option<usize>,
-) -> Result<PageImage> {
+fn on_white(image: DynamicImage) -> DynamicImage {
     if image.color().has_alpha() {
         let mut background =
             image::RgbaImage::from_pixel(image.width(), image.height(), image::Rgba([255; 4]));
         image::imageops::overlay(&mut background, &image, 0, 0);
-        image = DynamicImage::ImageRgba8(background);
+        DynamicImage::ImageRgba8(background)
+    } else {
+        image
     }
+}
+
+pub(crate) fn encode(
+    image: DynamicImage,
+    options: &PageOptions,
+    limit: Option<usize>,
+) -> Result<PageImage> {
+    encode_opaque(on_white(image), options, limit)
+}
+
+fn encode_opaque(
+    mut image: DynamicImage,
+    options: &PageOptions,
+    limit: Option<usize>,
+) -> Result<PageImage> {
     image = match options.color {
         ColorMode::Grayscale => DynamicImage::ImageLuma8(image.into_luma8()),
         ColorMode::Color => DynamicImage::ImageRgb8(image.into_rgb8()),
