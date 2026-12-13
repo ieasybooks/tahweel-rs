@@ -1376,3 +1376,29 @@ async fn startup_stops_on_a_cleanup_pagination_cycle_and_still_recognizes() {
         .unwrap();
     assert_eq!(r.recognize_page(&page()).await.unwrap().text, "نص\nعربي");
 }
+
+#[tokio::test]
+async fn retry_after_still_holds_the_account_when_page_attempts_run_out() {
+    let server = MockServer::start().await;
+    no_leftovers(&server).await;
+    tokens(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/upload/drive/v3/files"))
+        .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "1"))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    success(&server).await;
+    let mut cfg = config(&server, &["one"]);
+    cfg.max_attempts = 1;
+    let r = DriveRecognizer::new(cfg).await.unwrap();
+    let start = Instant::now();
+    assert!(matches!(
+        r.recognize_page(&page()).await,
+        Err(DriveError::Status { status: 503, .. })
+    ));
+    r.recognize_page(&page()).await.unwrap();
+    assert!(start.elapsed() >= Duration::from_secs(1));
+}

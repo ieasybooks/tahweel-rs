@@ -225,13 +225,21 @@ impl Inner {
                 refreshed = true;
                 continue;
             }
-            let Some(delay) = retry.delay(&error) else {
+            if !error.is_retryable() {
                 return Err(error);
-            };
-            if error.is_rate_limited() || error.retry_after().is_some() {
-                self.scheduler.hold(account, delay)?;
-            } else {
+            }
+            let delay = retry.delay(&error);
+            // Retry-After applies to the account even on this operation's last attempt.
+            if let Some(hold) = error
+                .retry_after()
+                .or(delay.filter(|_| error.is_rate_limited()))
+            {
+                self.scheduler.hold(account, hold)?;
+            } else if let Some(delay) = delay {
                 tokio::time::sleep(delay).await;
+            }
+            if delay.is_none() {
+                return Err(error);
             }
         }
     }
