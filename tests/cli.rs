@@ -1132,3 +1132,37 @@ fn failed_output_streams_preserve_exit_status_instead_of_panicking() {
         (Some(1), Some(1))
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn metadata_failure_in_a_subdirectory_cannot_report_success() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("books/nested");
+    fs::create_dir_all(&nested).unwrap();
+    write_image(&dir.path().join("books/readable.png"));
+    write_image(&nested.join("blocked.png"));
+    write_key(&dir.path().join("key.json"));
+    let server = mock_drive().await;
+    let mut cmd = service_command(dir.path(), &server);
+    cmd.args(["books", "-r", "--output-mode", "flat", "-o", "out"]);
+    let original = fs::metadata(&nested).unwrap().permissions();
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o400)).unwrap();
+    if fs::metadata(nested.join("blocked.png")).is_ok() {
+        fs::set_permissions(&nested, original).unwrap();
+        return; // Privileged callers may bypass directory permissions.
+    }
+    let result = run(cmd).await;
+    fs::set_permissions(&nested, original).unwrap();
+    // Some filesystems need a metadata lookup even to identify a directory entry.
+    // In that case discovery fails for the entire input directory.
+    assert!(
+        stderr(&result).contains("blocked.png")
+            || stderr(&result).contains("nested")
+            || stderr(&result).contains("books"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(!dir.path().join("out/blocked.txt").exists());
+    assert_eq!(result.status.code(), Some(3), "{}", stderr(&result));
+}

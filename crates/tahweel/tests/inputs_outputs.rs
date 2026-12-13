@@ -416,3 +416,23 @@ fn long_output_names_keep_their_distinct_tails_and_match_exists() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn metadata_failure_does_not_silently_omit_documents() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("input");
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("book.pdf");
+    fs::write(&file, b"%PDF-1.7").unwrap();
+
+    let permissions = fs::metadata(&folder).unwrap().permissions();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o400)).unwrap();
+    let result = Input::from(&folder).discover(false, None);
+    fs::set_permissions(&folder, permissions).unwrap();
+
+    if let Ok(documents) = result {
+        assert!(documents.iter().any(|document| document.path == file));
+    }
+}
