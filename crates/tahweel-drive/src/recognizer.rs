@@ -52,10 +52,7 @@ impl DriveRecognizer {
     pub async fn new(config: DriveConfig) -> Result<Self, DriveError> {
         config.validate()?;
         let client = request::client(config.request_timeout)?;
-        let credentials: Vec<_> = match &config.auth {
-            DriveAuth::ServiceAccounts(keys) => keys.iter().cloned().map(Credential::new).collect(),
-            DriveAuth::OAuth(token) => vec![Credential::oauth(token.clone())?],
-        };
+        let credentials = Credential::for_auth(&config.auth)?;
         let scheduler = Scheduler::new(credentials.len(), config.concurrency_per_account);
         let recognizer = Self {
             inner: Arc::new(Inner {
@@ -104,12 +101,12 @@ impl DriveRecognizer {
                 Ok(Some(id)) => id,
                 Ok(None) => continue,
                 Err(error)
-                    if self.inner.credentials[slot.index].is_service_account()
+                    if matches!(self.inner.config.auth, DriveAuth::ServiceAccounts(_))
                         && error.is_storage_quota() =>
                 {
                     if self.inner.scheduler.disable(slot.index) {
                         tracing::warn!(
-                            account = self.inner.credentials[slot.index].name(),
+                            account = self.inner.config.auth.account_name(slot.index),
                             "Google Drive account has no storage; disabling its lane"
                         );
                     }
@@ -300,14 +297,14 @@ impl Inner {
         let mut deleted = 0;
         if let Err(error) = self.sweep_leftovers(account, &mut deleted).await {
             tracing::warn!(
-                account = self.credentials[account].name(),
+                account = self.config.auth.account_name(account),
                 error = %error,
                 "could not list leftover Google Drive files"
             );
         }
         if deleted > 0 {
             tracing::warn!(
-                account = self.credentials[account].name(),
+                account = self.config.auth.account_name(account),
                 count = deleted,
                 "deleted leftover Google Drive files"
             );

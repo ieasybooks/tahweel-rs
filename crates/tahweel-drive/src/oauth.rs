@@ -44,6 +44,8 @@ pub struct OAuthToken {
     pub(crate) expires_at: u64,
     #[serde(skip)]
     path: Option<PathBuf>,
+    #[serde(skip)]
+    pending_save: bool,
 }
 
 impl fmt::Debug for OAuthToken {
@@ -72,6 +74,7 @@ impl OAuthToken {
                 .checked_add(expires_in.as_secs())
                 .ok_or(DriveError::InvalidResponse("token expiry is out of range"))?,
             path: None,
+            pending_save: false,
         };
         token.validate()?;
         Ok(token)
@@ -130,11 +133,12 @@ impl OAuthToken {
             )
         })?;
         self.path = Some(path.to_owned());
+        self.pending_save = false;
         Ok(())
     }
 
-    pub(crate) fn has_path(&self) -> bool {
-        self.path.is_some()
+    pub(crate) fn pending_save(&self) -> bool {
+        self.pending_save
     }
 
     pub(crate) fn save_current(&mut self) -> Result<(), DriveError> {
@@ -142,19 +146,6 @@ impl OAuthToken {
             self.save(path)?;
         }
         Ok(())
-    }
-
-    pub(crate) async fn persist_refresh(mut self) -> Result<Self, DriveError> {
-        if let Some(path) = self.path.clone() {
-            tokio::task::spawn_blocking(move || {
-                self.save(path)?;
-                Ok(self)
-            })
-            .await
-            .map_err(|_| DriveError::TokenFileTask)?
-        } else {
-            Ok(self)
-        }
     }
 
     pub(crate) fn refreshed(&self, response: &TokenResponse) -> Result<Self, DriveError> {
@@ -167,6 +158,7 @@ impl OAuthToken {
             Duration::from_secs(response.expires_in),
         )?;
         next.path.clone_from(&self.path);
+        next.pending_save = next.path.is_some();
         Ok(next)
     }
 }
@@ -365,9 +357,7 @@ impl SignIn {
         // A lost response can consume the code; a rejected retry asks the caller
         // to start sign-in again. Transport failures still get the normal retry budget.
         let bytes = request::token_request(request, request::Retry::default()).await?;
-        let response: TokenResponse = serde_json::from_slice(&bytes)
-            .map_err(|_| DriveError::InvalidResponse("invalid sign-in token response"))?;
-        response.validate()?;
+        let response = TokenResponse::parse(&bytes, "invalid sign-in token response")?;
         let refresh = response.refresh_token.ok_or(DriveError::InvalidResponse(
             "Google did not return a refresh token",
         ))?;
@@ -376,8 +366,13 @@ impl SignIn {
             refresh,
             Duration::from_secs(response.expires_in),
         )?;
-        token.path = Some(self.config.token_path.clone());
-        token.persist_refresh().await
+        let path = self.config.token_path.clone();
+        tokio::task::spawn_blocking(move || {
+            token.save(path)?;
+            Ok(token)
+        })
+        .await
+        .map_err(|_| DriveError::TokenFileTask)?
     }
 }
 
