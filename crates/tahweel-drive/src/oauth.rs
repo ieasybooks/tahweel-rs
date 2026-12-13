@@ -55,7 +55,7 @@ impl fmt::Debug for OAuthToken {
             .field("refresh_token", &"[redacted]")
             .field("expires_at", &self.expires_at)
             .field("path", &self.path)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

@@ -2,7 +2,7 @@ use std::{collections::HashSet, fmt, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use reqwest::{Method, RequestBuilder};
+use reqwest::{RequestBuilder, Url};
 use serde::Deserialize;
 use tahweel::{BoxError, PageImage, Recognition, Recognizer};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -11,6 +11,24 @@ use crate::auth::Credential;
 use crate::request::{self, Retry};
 use crate::scheduler::{Scheduler, Slot};
 use crate::{DriveAuth, DriveConfig, DriveError};
+
+const TAG_KEY: &str = "tahweel";
+const TAG_VALUE: &str = "ocr";
+
+#[derive(Deserialize)]
+struct DriveFile {
+    id: String,
+}
+
+fn files_url(base: &str, segments: &[&str]) -> Url {
+    let mut url = Url::parse(base.trim_end_matches('/')).expect("configuration URLs are validated");
+    url.path_segments_mut()
+        .expect("HTTP URLs support path segments")
+        .pop_if_empty()
+        .extend(["drive", "v3", "files"])
+        .extend(segments);
+    url
+}
 
 /// A shared Google Drive OCR client with per-account scheduling and token caching.
 ///
@@ -90,40 +108,7 @@ impl DriveRecognizer {
                 limit: self.inner.config.max_image_bytes,
             });
         }
-        let (body, content_type) = multipart(page);
-        loop {
-            let slot = self.inner.scheduler.acquire().await?;
-            let upload = self
-                .inner
-                .upload(slot.index, body.clone(), &content_type)
-                .await;
-            let id = match upload {
-                Ok(Some(id)) => id,
-                Ok(None) => continue,
-                Err(error)
-                    if matches!(self.inner.config.auth, DriveAuth::ServiceAccounts(_))
-                        && error.is_storage_quota() =>
-                {
-                    if self.inner.scheduler.disable(slot.index) {
-                        tracing::warn!(
-                            account = self.inner.config.auth.account_name(slot.index),
-                            "Google Drive account has no storage; disabling its lane"
-                        );
-                    }
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            // No await between learning the file ID and installing the cleanup guard.
-            let mut file = UploadedFile {
-                inner: self.inner.clone(),
-                slot: Some(slot),
-                id,
-            };
-            let result = self.inner.export(file.account(), &file.id).await;
-            file.cleanup().await;
-            return result.map(Recognition::new);
-        }
+        self.inner.upload(page).await?.recognize().await
     }
 }
 
@@ -154,7 +139,7 @@ impl Inner {
     async fn request(
         &self,
         account: usize,
-        request: RequestBuilder,
+        request: &RequestBuilder,
         kind: RequestKind,
     ) -> Result<Option<Bytes>, DriveError> {
         // Only an upload may be skipped when another page disables its lane.
@@ -215,75 +200,58 @@ impl Inner {
         }
     }
 
-    async fn upload(
-        &self,
-        account: usize,
-        body: Bytes,
-        content_type: &str,
-    ) -> Result<Option<String>, DriveError> {
-        #[derive(Deserialize)]
-        struct Uploaded {
-            id: String,
-        }
+    async fn upload(self: &Arc<Self>, page: &PageImage) -> Result<UploadedFile, DriveError> {
+        let (body, content_type) = multipart(page);
         let mut request = self
             .client
-            .post(format!(
-                "{}/drive/v3/files",
-                self.config.upload_base.trim_end_matches('/')
-            ))
+            .post(files_url(&self.config.upload_base, &[]))
             .query(&[("uploadType", "multipart"), ("fields", "id")])
             .header(reqwest::header::CONTENT_TYPE, content_type)
             .body(body);
         if let Some(language) = &self.config.language {
             request = request.query(&[("ocrLanguage", language)]);
         }
-        let Some(bytes) = self.request(account, request, RequestKind::Upload).await? else {
-            return Ok(None);
-        };
-        let uploaded: Uploaded = serde_json::from_slice(&bytes)
-            .map_err(|_| DriveError::InvalidResponse("upload did not return a file ID"))?;
-        if uploaded.id.is_empty() {
-            return Err(DriveError::InvalidResponse(
-                "upload returned an empty file ID",
-            ));
-        }
-        Ok(Some(uploaded.id))
-    }
-
-    fn file_request(&self, method: Method, id: &str, export: bool) -> RequestBuilder {
-        let mut url = reqwest::Url::parse(&format!(
-            "{}/drive/v3/files/",
-            self.config.api_base.trim_end_matches('/')
-        ))
-        .expect("configuration URLs are validated");
-        {
-            let mut segments = url
-                .path_segments_mut()
-                .expect("HTTP URLs support path segments");
-            segments.pop_if_empty().push(id);
-            if export {
-                segments.push("export");
+        loop {
+            let slot = self.scheduler.acquire().await?;
+            let bytes = match self
+                .request(slot.index, &request, RequestKind::Upload)
+                .await
+            {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => continue,
+                Err(error)
+                    if matches!(self.config.auth, DriveAuth::ServiceAccounts(_))
+                        && error.is_storage_quota() =>
+                {
+                    if self.scheduler.disable(slot.index) {
+                        tracing::warn!(
+                            account = self.config.auth.account_name(slot.index),
+                            "Google Drive account has no storage; disabling its lane"
+                        );
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let file: DriveFile = serde_json::from_slice(&bytes)
+                .map_err(|_| DriveError::InvalidResponse("upload did not return a file ID"))?;
+            if file.id.is_empty() {
+                return Err(DriveError::InvalidResponse(
+                    "upload returned an empty file ID",
+                ));
             }
+            // No await between learning the file ID and installing the cleanup guard.
+            return Ok(UploadedFile {
+                inner: self.clone(),
+                slot: Some(slot),
+                id: file.id,
+            });
         }
-        self.client.request(method, url)
-    }
-
-    async fn export(&self, account: usize, id: &str) -> Result<String, DriveError> {
-        let request = self
-            .file_request(Method::GET, id, true)
-            .query(&[("mimeType", "text/plain")]);
-        let bytes = self
-            .request(account, request, RequestKind::File)
-            .await?
-            .expect("only uploads can be skipped");
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|_| DriveError::InvalidResponse("export was not UTF-8 text"))?;
-        Ok(clean_text(text))
     }
 
     async fn delete(&self, account: usize, id: &str, kind: RequestKind) -> bool {
-        let request = self.file_request(Method::DELETE, id, false);
-        if let Err(error) = self.request(account, request, kind).await {
+        let request = self.client.delete(files_url(&self.config.api_base, &[id]));
+        if let Err(error) = self.request(account, &request, kind).await {
             // A repeated delete after cancellation can find the file already gone.
             if !matches!(error, DriveError::Status { status: 404, .. }) {
                 tracing::warn!(file_id = id, error = %error, "could not delete temporary Google Drive file");
@@ -313,22 +281,18 @@ impl Inner {
 
     async fn sweep_leftovers(&self, account: usize, deleted: &mut usize) -> Result<(), DriveError> {
         #[derive(Deserialize)]
-        struct File {
-            id: String,
-        }
-        #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Page {
             next_page_token: Option<String>,
             #[serde(default)]
-            files: Vec<File>,
+            files: Vec<DriveFile>,
         }
 
         let cutoff = (OffsetDateTime::now_utc() - time::Duration::hours(1))
             .format(&Rfc3339)
             .map_err(|_| DriveError::Config("could not format the cleanup cutoff time".into()))?;
         let query = format!(
-            "appProperties has {{ key='tahweel' and value='ocr' }} \
+            "appProperties has {{ key='{TAG_KEY}' and value='{TAG_VALUE}' }} \
              and createdTime < '{cutoff}' and trashed = false"
         );
         let mut page_token = None;
@@ -336,16 +300,13 @@ impl Inner {
         loop {
             let mut request = self
                 .client
-                .get(format!(
-                    "{}/drive/v3/files",
-                    self.config.api_base.trim_end_matches('/')
-                ))
+                .get(files_url(&self.config.api_base, &[]))
                 .query(&[("q", query.as_str()), ("fields", "nextPageToken,files(id)")]);
             if let Some(token) = &page_token {
                 request = request.query(&[("pageToken", token)]);
             }
             let bytes = self
-                .request(account, request, RequestKind::Cleanup)
+                .request(account, &request, RequestKind::Cleanup)
                 .await?
                 .expect("only uploads can be skipped");
             let page: Page = serde_json::from_slice(&bytes)
@@ -378,18 +339,32 @@ struct UploadedFile {
 }
 
 impl UploadedFile {
-    fn account(&self) -> usize {
-        self.slot
+    async fn recognize(mut self) -> Result<Recognition, DriveError> {
+        let account = self
+            .slot
             .as_ref()
             .expect("file owns its account until cleanup")
-            .index
-    }
-
-    async fn cleanup(&mut self) {
+            .index;
+        let request = self
+            .inner
+            .client
+            .get(files_url(
+                &self.inner.config.api_base,
+                &[&self.id, "export"],
+            ))
+            .query(&[("mimeType", "text/plain")]);
+        let result = self
+            .inner
+            .request(account, &request, RequestKind::File)
+            .await;
         self.inner
-            .delete(self.account(), &self.id, RequestKind::File)
+            .delete(account, &self.id, RequestKind::File)
             .await;
         self.slot.take();
+        let bytes = result?.expect("only uploads can be skipped");
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| DriveError::InvalidResponse("export was not UTF-8 text"))?;
+        Ok(Recognition::new(clean_text(text)))
     }
 }
 
@@ -420,7 +395,7 @@ fn multipart(page: &PageImage) -> (Bytes, String) {
     let metadata = serde_json::json!({
         "name": name,
         "mimeType": "application/vnd.google-apps.document",
-        "appProperties": {"tahweel": "ocr"},
+        "appProperties": {(TAG_KEY): TAG_VALUE},
     });
     let metadata_part = format!(
         "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n"
