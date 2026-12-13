@@ -146,14 +146,17 @@ impl OutputWriter {
     /// `name` is an output file stem, as supplied by a discovered [`crate::Document`].
     /// An empty format list is useful when only the pipeline's in-memory results are needed.
     pub fn write(&self, dir: &Path, name: &str, pages: &[String]) -> Result<Vec<PathBuf>> {
+        self.stage(dir, name, pages)?.publish()
+    }
+
+    pub(crate) fn stage(&self, dir: &Path, name: &str, pages: &[String]) -> Result<StagedOutput> {
         if self.formats.is_empty() {
-            return Ok(Vec::new());
+            return Ok(StagedOutput(Vec::new()));
         }
         std::fs::create_dir_all(dir)
             .map_err(|source| Error::io(format!("creating {}", dir.display()), source))?;
-        let paths = self.outputs(dir, name);
         let mut staged = Vec::new();
-        for (format, path) in self.formats.iter().zip(&paths) {
+        for (format, path) in self.formats.iter().zip(self.outputs(dir, name)) {
             let bytes = self.render(*format, pages)?;
             let stage = || -> std::io::Result<_> {
                 let mut temporary = output_file(dir)?;
@@ -161,15 +164,24 @@ impl OutputWriter {
                 temporary.as_file().sync_all()?;
                 Ok(temporary)
             };
-            staged.push(
-                stage()
-                    .map_err(|source| Error::io(format!("writing {}", path.display()), source))?,
-            );
+            let file = stage()
+                .map_err(|source| Error::io(format!("writing {}", path.display()), source))?;
+            staged.push((file, path));
         }
-        for (temporary, path) in staged.into_iter().zip(&paths) {
+        Ok(StagedOutput(staged))
+    }
+}
+
+pub(crate) struct StagedOutput(Vec<(tempfile::NamedTempFile, PathBuf)>);
+
+impl StagedOutput {
+    pub(crate) fn publish(self) -> Result<Vec<PathBuf>> {
+        let mut paths = Vec::with_capacity(self.0.len());
+        for (temporary, path) in self.0 {
             temporary
-                .persist(path)
+                .persist(&path)
                 .map_err(|error| Error::io(format!("writing {}", path.display()), error.error))?;
+            paths.push(path);
         }
         Ok(paths)
     }

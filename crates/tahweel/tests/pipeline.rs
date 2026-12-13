@@ -1219,3 +1219,51 @@ async fn oversized_png_beyond_jpeg_dimensions_is_shrunk_before_fallback() {
         assert!(seen[0].data.len() <= limit);
     }
 }
+
+#[test]
+fn aborting_a_run_retires_its_queued_output_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("page.png");
+    let output = dir.path().join("page.txt");
+    image(&input, 20, 10);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Occupy the sole blocking worker just before the pipeline queues its write.
+    let (entered, wait) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(Some((entered, blocked)));
+    let progress = move |event: Event| {
+        if matches!(event, Event::PageRecognized { .. }) {
+            let (entered, blocked) = gate.lock().unwrap().take().unwrap();
+            drop(tokio::task::spawn_blocking(move || {
+                let _ = entered.send(());
+                let _ = blocked.recv_timeout(Duration::from_secs(15));
+            }));
+        }
+    };
+    runtime.block_on(async {
+        let run = tokio::spawn(async move {
+            Tahweel::builder(Arc::new(Fake::new(1)))
+                .output(OutputWriter::new().formats([Format::Txt]))
+                .build()
+                .run([Input::from(input)], &progress)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .unwrap()
+            .unwrap();
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        fs::write(&output, "replacement").unwrap();
+        release.send(()).unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+    });
+    drop(runtime);
+    assert_eq!(fs::read_to_string(output).unwrap(), "replacement");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}

@@ -147,12 +147,22 @@ impl DocumentState {
         let pages: Vec<_> = std::mem::take(&mut self.texts).into_values().collect();
         let writer = writer.clone();
         let written = tokio::task::spawn_blocking(move || {
-            let outputs = writer.write(&target.dir, &target.name, &pages)?;
-            Ok::<_, Error>((pages, outputs))
+            let staged = writer.stage(&target.dir, &target.name, &pages)?;
+            Ok::<_, Error>((pages, staged))
         })
-        .await;
+        .await
+        .map_err(|source| Error::Task {
+            context: "writing outputs".into(),
+            source,
+        })
+        // A detached blocking worker may finish staging, but only the live run
+        // may replace destinations. No suspension point during publication.
+        .and_then(|result| {
+            let (pages, staged) = result?;
+            Ok((pages, staged.publish()?))
+        });
         match written {
-            Ok(Ok((pages, outputs))) => {
+            Ok((pages, outputs)) => {
                 // Repeated inputs share a checkpoint. Delete it once every occurrence has
                 // written its outputs; failed or cancelled occurrences keep their saved pages.
                 if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
@@ -169,14 +179,7 @@ impl DocumentState {
                 });
                 self.status = Some(DocumentStatus::Converted { pages, outputs });
             }
-            Ok(Err(error)) => self.fail(error, progress),
-            Err(source) => self.fail(
-                Error::Task {
-                    context: "writing outputs".into(),
-                    source,
-                },
-                progress,
-            ),
+            Err(error) => self.fail(error, progress),
         }
     }
 
