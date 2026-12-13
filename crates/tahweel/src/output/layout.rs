@@ -121,13 +121,13 @@ impl Layout {
     }
 
     /// Explicit inputs can use an output extension, so reserve their paths too.
-    pub(crate) fn reserve_input(&mut self, path: &Path) -> Result<()> {
+    pub(crate) fn reserve_input(&mut self, path: &Path) -> Result<PathBuf> {
         let canonical = dunce::canonicalize(path)
             .map_err(|source| Error::io(format!("resolving {}", path.display()), source))?;
         let named = normalize_dir(parent(path))?.join(path.file_name().unwrap_or(path.as_os_str()));
         self.reserved.insert(path_key(&canonical));
         self.reserved.insert(path_key(&named));
-        Ok(())
+        Ok(canonical)
     }
 
     /// Register all known directories before any document claims a file name.
@@ -137,13 +137,9 @@ impl Layout {
         Ok(dir)
     }
 
-    pub(crate) fn plan(&mut self, document: &Document, dir: &Path) -> Result<Target> {
-        self.reserve(dir, &document.id)
-    }
-
-    /// Finds a name whose files are all free in `dir`, then reserves those files.
-    fn reserve(&mut self, dir: &Path, name: &str) -> Result<Target> {
-        let dir = normalize_dir(dir)?;
+    /// Assign a name after all directories and input files have been reserved.
+    pub(crate) fn assign(&mut self, document: &Document, dir: PathBuf) -> Target {
+        let name = &document.id;
         let writer = &self.writer;
         let files = |name: &str| writer.outputs(&dir, name);
         let name = unique_name(name, writer.stem_limit(), |candidate| {
@@ -153,7 +149,7 @@ impl Layout {
         self.reserved
             .extend(files(&name).iter().map(|path| path_key(path)));
         self.names.insert(path_key(&dir.join(&name)));
-        Ok(Target { dir, name })
+        Target { dir, name }
     }
 
     /// Whether nothing in this run and no existing directory uses `path`.
@@ -267,16 +263,14 @@ mod tests {
         let root = layout.require_directory(dir).unwrap();
         layout.require_directory(&dir.join("book-2.txt")).unwrap();
         let document = Document::new(Path::new("book.pdf"), DocumentKind::Pdf);
-        let first = layout.plan(&document, &root).unwrap();
+        let first = layout.assign(&document, root.clone());
         assert_eq!(first.name, "book");
-        let second = layout
-            .plan(
-                &Document::new(Path::new("BOOK.jpg"), DocumentKind::Image),
-                &root,
-            )
-            .unwrap();
+        let second = layout.assign(
+            &Document::new(Path::new("BOOK.jpg"), DocumentKind::Image),
+            root.clone(),
+        );
         assert_eq!(second.name, "BOOK-3");
-        assert_eq!(layout.plan(&document, &root).unwrap().name, "book-4");
+        assert_eq!(layout.assign(&document, root.clone()).name, "book-4");
         assert!(!first.exists(&writer));
         writer
             .write(&first.dir, &first.name, &["text".into()])
@@ -284,7 +278,7 @@ mod tests {
         assert!(first.exists(&writer));
         // Existing files retain their names, so skip_existing can find them on the next run.
         let mut next = Layout::new(OutputMode::Flat(dir.into()), writer, &[]);
-        assert_eq!(next.plan(&document, &root).unwrap().name, "book");
+        assert_eq!(next.assign(&document, root).name, "book");
     }
 
     #[test]
@@ -295,7 +289,12 @@ mod tests {
         let mut layout = Layout::new(OutputMode::SideBySide, OutputWriter::new(), &[]);
         layout.reserve_input(&input).unwrap();
         let document = Document::new(&input, DocumentKind::Pdf);
-        assert_eq!(layout.plan(&document, temp.path()).unwrap().name, "book-2");
+        assert_eq!(
+            layout
+                .assign(&document, normalize_dir(temp.path()).unwrap())
+                .name,
+            "book-2"
+        );
     }
 
     #[test]
@@ -303,8 +302,18 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut layout = Layout::new(OutputMode::SideBySide, OutputWriter::new().formats([]), &[]);
         let document = Document::new(Path::new("book.pdf"), DocumentKind::Pdf);
-        assert_eq!(layout.plan(&document, temp.path()).unwrap().name, "book");
-        assert_eq!(layout.plan(&document, temp.path()).unwrap().name, "book-2");
+        assert_eq!(
+            layout
+                .assign(&document, normalize_dir(temp.path()).unwrap())
+                .name,
+            "book"
+        );
+        assert_eq!(
+            layout
+                .assign(&document, normalize_dir(temp.path()).unwrap())
+                .name,
+            "book-2"
+        );
     }
 
     #[test]
@@ -345,7 +354,12 @@ mod tests {
         let mut layout = Layout::new(OutputMode::SideBySide, OutputWriter::new(), &[]);
         layout.reserve_input(&alias).unwrap();
         let document = Document::new(&alias, DocumentKind::Pdf);
-        assert_eq!(layout.plan(&document, temp.path()).unwrap().name, "book-2");
+        assert_eq!(
+            layout
+                .assign(&document, normalize_dir(temp.path()).unwrap())
+                .name,
+            "book-2"
+        );
     }
 
     #[cfg(unix)]
@@ -358,13 +372,9 @@ mod tests {
         std::os::unix::fs::symlink(&dir, &alias).unwrap();
         let mut layout = Layout::new(OutputMode::Flat(dir.clone()), OutputWriter::new(), &[]);
         let document = Document::new(Path::new("book.pdf"), DocumentKind::Pdf);
-        assert_eq!(layout.plan(&document, &dir).unwrap().name, "book");
-        assert_eq!(
-            layout
-                .plan(&document, &alias.join("nested/.."))
-                .unwrap()
-                .name,
-            "book-2"
-        );
+        let direct = layout.require_directory(&dir).unwrap();
+        let linked = layout.require_directory(&alias.join("nested/..")).unwrap();
+        assert_eq!(layout.assign(&document, direct).name, "book");
+        assert_eq!(layout.assign(&document, linked).name, "book-2");
     }
 }

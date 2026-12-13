@@ -14,6 +14,15 @@ pub enum DriveAuth {
     OAuth(OAuthToken),
 }
 
+impl DriveAuth {
+    pub(crate) fn account_name(&self, index: usize) -> &str {
+        match self {
+            Self::ServiceAccounts(keys) => keys[index].client_email(),
+            Self::OAuth(_) => "Google sign-in",
+        }
+    }
+}
+
 /// Google Drive settings. Start with [`Self::new`] and adjust the public fields.
 #[derive(Debug, Clone)]
 #[non_exhaustive]

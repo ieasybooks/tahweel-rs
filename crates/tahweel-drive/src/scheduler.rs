@@ -3,7 +3,10 @@ use std::time::Duration;
 
 use tokio::{sync::Notify, time::Instant};
 
-use crate::DriveError;
+use crate::{
+    DriveError,
+    request::{self, Retry},
+};
 
 pub(crate) struct Scheduler {
     state: Mutex<State>,
@@ -162,13 +165,38 @@ impl Scheduler {
         self.changed.notify_waiters();
     }
 
-    pub(crate) fn hold(&self, index: usize, delay: Duration) -> Result<(), DriveError> {
-        let until = crate::request::retry_deadline(delay)?;
+    /// Back off just this operation on transient failures. Rate limits and explicit
+    /// Retry-After delays apply to the entire account, even after the last attempt.
+    pub(crate) fn next_attempt(
+        &self,
+        index: usize,
+        retry: &mut Retry,
+        error: DriveError,
+    ) -> Result<Instant, DriveError> {
+        let delay = retry.delay(&error);
+        if error.is_retryable()
+            && let Some(hold) = error.retry_after()
+        {
+            let until = self.hold(index, hold)?;
+            return delay.map(|_| until).ok_or(error);
+        }
+        let Some(delay) = delay else {
+            return Err(error);
+        };
+        if error.is_rate_limited() {
+            self.hold(index, delay)
+        } else {
+            request::retry_deadline(delay)
+        }
+    }
+
+    fn hold(&self, index: usize, delay: Duration) -> Result<Instant, DriveError> {
+        let until = request::retry_deadline(delay)?;
         let mut state = self.lock();
         state.lanes[index].held_until = state.lanes[index].held_until.max(until);
         drop(state);
         self.changed.notify_waiters();
-        Ok(())
+        Ok(until)
     }
 
     /// Return false when an upload should release its slot and acquire another lane.

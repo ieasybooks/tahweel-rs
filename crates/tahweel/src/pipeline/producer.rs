@@ -10,10 +10,77 @@ use tokio_util::sync::CancellationToken;
 use crate::checkpoint::Checkpoint;
 use crate::{Document, DocumentKind, Error, PageImage, PageOptions, Result};
 
-pub(super) struct SourceJob {
-    pub(super) index: usize,
-    pub(super) document: Document,
-    pub(super) failed: Arc<AtomicBool>,
+use super::{DocumentState, Tahweel};
+
+/// One image being prepared or queued for each in-flight recognition.
+pub(super) fn capacity(concurrency: usize) -> Result<usize> {
+    concurrency
+        .checked_mul(2)
+        .filter(|&size| size > 0 && size <= Semaphore::MAX_PERMITS)
+        .ok_or_else(|| Error::InvalidOptions("recognizer concurrency is out of range".into()))
+}
+
+pub(super) struct Worker(std::thread::JoinHandle<Result<()>>);
+
+impl Worker {
+    pub(super) fn start(
+        pipeline: &Tahweel,
+        states: &[DocumentState],
+        capacity: usize,
+        stop: &CancellationToken,
+    ) -> Result<(Self, mpsc::Receiver<Message>)> {
+        let jobs = states
+            .iter()
+            .enumerate()
+            .filter(|(_, state)| state.status.is_none())
+            .map(|(index, state)| SourceJob {
+                index,
+                document: state.document.clone(),
+                failed: state.failed.clone(),
+            })
+            .collect();
+        let (sender, receiver) = mpsc::channel(capacity);
+        let source = Producer {
+            jobs,
+            options: pipeline.page_options.clone(),
+            pdfium_library: pipeline.pdfium_library.clone(),
+            limit: pipeline.recognizer.max_image_bytes(),
+            checkpoints: pipeline.checkpoints.clone(),
+            checkpoint_access: Arc::default(),
+            label: pipeline.checkpoint_label.clone(),
+            stop: stop.clone(),
+            sender,
+            slots: Arc::new(Semaphore::new(capacity)),
+        };
+        // A full page queue can block the producer until the collector finishes a
+        // checkpoint or output write. Leave the runtime's blocking pool free for those writes.
+        let runtime = tokio::runtime::Handle::current();
+        let producer = std::thread::Builder::new()
+            .spawn(move || {
+                let _runtime = runtime.enter();
+                source.run()
+            })
+            .map_err(|err| Error::io("starting the page producer", err))?;
+        Ok((Self(producer), receiver))
+    }
+
+    pub(super) async fn finish(self) -> Result<()> {
+        tokio::task::spawn_blocking(move || match self.0.join() {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        })
+        .await
+        .map_err(|source| Error::Task {
+            context: "rendering pages".into(),
+            source,
+        })?
+    }
+}
+
+struct SourceJob {
+    index: usize,
+    document: Document,
+    failed: Arc<AtomicBool>,
 }
 
 pub(super) enum Message {
@@ -35,21 +102,21 @@ pub(super) enum Message {
     },
 }
 
-pub(super) struct Producer {
-    pub(super) jobs: Vec<SourceJob>,
-    pub(super) options: PageOptions,
-    pub(super) pdfium_library: Option<PathBuf>,
-    pub(super) limit: Option<usize>,
-    pub(super) checkpoints: Option<PathBuf>,
-    pub(super) checkpoint_access: Arc<std::sync::Mutex<()>>,
-    pub(super) label: String,
-    pub(super) stop: CancellationToken,
-    pub(super) sender: mpsc::Sender<Message>,
-    pub(super) slots: Arc<Semaphore>,
+struct Producer {
+    jobs: Vec<SourceJob>,
+    options: PageOptions,
+    pdfium_library: Option<PathBuf>,
+    limit: Option<usize>,
+    checkpoints: Option<PathBuf>,
+    checkpoint_access: Arc<std::sync::Mutex<()>>,
+    label: String,
+    stop: CancellationToken,
+    sender: mpsc::Sender<Message>,
+    slots: Arc<Semaphore>,
 }
 
 impl Producer {
-    pub(super) fn run(self) -> Result<()> {
+    fn run(self) -> Result<()> {
         let pdfium = if !self.stop.is_cancelled()
             && self
                 .jobs

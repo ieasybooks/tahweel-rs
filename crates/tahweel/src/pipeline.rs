@@ -1,10 +1,11 @@
+mod plan;
 mod producer;
 mod state;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -12,7 +13,7 @@ use crate::{
     Document, Error, Event, Input, OutputMode, OutputWriter, PageOptions, Progress, Recognizer,
     Result,
 };
-use producer::{Message, SourceJob};
+use producer::Message;
 use state::{DocumentState, FinishedPage};
 
 /// Converts local documents with one bounded stream of page images across the whole run.
@@ -22,13 +23,9 @@ use state::{DocumentState, FinishedPage};
 /// and unfinished documents are reported as [`DocumentStatus::Cancelled`].
 pub struct Tahweel {
     recognizer: Arc<dyn Recognizer>,
-    output: OutputWriter,
-    output_mode: OutputMode,
+    planning: plan::Settings,
     page_options: PageOptions,
     pdfium_library: Option<PathBuf>,
-    recursive: bool,
-    skip_existing: bool,
-    reserved_inputs: Vec<PathBuf>,
     checkpoints: Option<PathBuf>,
     checkpoint_label: String,
     cancellation: CancellationToken,
@@ -37,12 +34,12 @@ pub struct Tahweel {
 impl std::fmt::Debug for Tahweel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Tahweel")
-            .field("output", &self.output)
-            .field("output_mode", &self.output_mode)
+            .field("output", &self.planning.output)
+            .field("output_mode", &self.planning.output_mode)
             .field("page_options", &self.page_options)
             .field("pdfium_library", &self.pdfium_library)
-            .field("recursive", &self.recursive)
-            .field("skip_existing", &self.skip_existing)
+            .field("recursive", &self.planning.recursive)
+            .field("skip_existing", &self.planning.skip_existing)
             .field("checkpoints", &self.checkpoints)
             .field("checkpoint_label", &self.checkpoint_label)
             .finish_non_exhaustive()
@@ -60,21 +57,21 @@ impl TahweelBuilder {
     #[doc(hidden)]
     #[must_use]
     pub fn reserve_input_files(mut self, paths: Vec<PathBuf>) -> Self {
-        self.pipeline.reserved_inputs = paths;
+        self.pipeline.planning.reserved_inputs = paths;
         self
     }
 
     /// Selects output formats and the TXT separator. Defaults to all formats.
     #[must_use]
     pub fn output(mut self, writer: OutputWriter) -> Self {
-        self.pipeline.output = writer;
+        self.pipeline.planning.output = writer;
         self
     }
 
     /// Selects output destinations. Defaults to [`OutputMode::SideBySide`].
     #[must_use]
     pub fn output_mode(mut self, mode: OutputMode) -> Self {
-        self.pipeline.output_mode = mode;
+        self.pipeline.planning.output_mode = mode;
         self
     }
 
@@ -99,14 +96,14 @@ impl TahweelBuilder {
     /// Includes nested directories. Directory symlinks found during traversal and nested output directories are skipped.
     #[must_use]
     pub fn recursive(mut self, recursive: bool) -> Self {
-        self.pipeline.recursive = recursive;
+        self.pipeline.planning.recursive = recursive;
         self
     }
 
     /// Skips documents only when every requested output already exists.
     #[must_use]
     pub fn skip_existing(mut self, skip: bool) -> Self {
-        self.pipeline.skip_existing = skip;
+        self.pipeline.planning.skip_existing = skip;
         self
     }
 
@@ -205,13 +202,9 @@ impl Tahweel {
         TahweelBuilder {
             pipeline: Self {
                 recognizer: Arc::new(recognizer),
-                output: OutputWriter::new(),
-                output_mode: OutputMode::default(),
+                planning: plan::Settings::default(),
                 page_options: PageOptions::default(),
                 pdfium_library: None,
-                recursive: false,
-                skip_existing: false,
-                reserved_inputs: Vec::new(),
                 checkpoints: None,
                 checkpoint_label: String::new(),
                 cancellation: CancellationToken::new(),
@@ -231,14 +224,14 @@ impl Tahweel {
     ) -> Result<RunReport> {
         self.page_options.validate()?;
         let concurrency = self.recognizer.max_in_flight();
-        if concurrency == 0 || concurrency > Semaphore::MAX_PERMITS / 2 {
-            return Err(Error::InvalidOptions(
-                "recognizer concurrency is out of range".into(),
-            ));
-        }
+        let capacity = producer::capacity(concurrency)?;
         let stop = self.cancellation.child_token();
         let _abort_producer = stop.clone().drop_guard();
-        let (mut states, failed_inputs) = self.plan(inputs.into_iter().collect()).await?;
+        let (mut states, failed_inputs) = self
+            .planning
+            .clone()
+            .plan(inputs.into_iter().collect())
+            .await?;
         for failed in &failed_inputs {
             progress.report(Event::InputFailed {
                 input: failed.input.clone(),
@@ -248,54 +241,15 @@ impl Tahweel {
         for state in &states {
             state.report_planned(progress);
         }
-        let jobs = states
-            .iter()
-            .enumerate()
-            .filter(|(_, state)| state.status.is_none())
-            .map(|(index, state)| SourceJob {
-                index,
-                document: state.document.clone(),
-                failed: state.failed.clone(),
-            })
-            .collect();
-        let (sender, receiver) = mpsc::channel(concurrency * 2);
-        let source = producer::Producer {
-            jobs,
-            options: self.page_options.clone(),
-            pdfium_library: self.pdfium_library.clone(),
-            limit: self.recognizer.max_image_bytes(),
-            checkpoints: self.checkpoints.clone(),
-            checkpoint_access: Arc::default(),
-            label: self.checkpoint_label.clone(),
-            stop: stop.clone(),
-            sender,
-            slots: Arc::new(Semaphore::new(concurrency * 2)),
-        };
-        // A full page queue can block the producer until the collector finishes a
-        // checkpoint or output write. Leave the runtime's blocking pool free for those writes.
-        let runtime = tokio::runtime::Handle::current();
-        let producer = std::thread::Builder::new()
-            .spawn(move || {
-                let _runtime = runtime.enter();
-                source.run()
-            })
-            .map_err(|err| Error::io("starting the page producer", err))?;
+        let (producer, receiver) = producer::Worker::start(self, &states, capacity, &stop)?;
         let collected = self
             .collect(receiver, &mut states, concurrency, &stop, progress)
             .await;
         // Closing the receiver releases a blocked send. Wait for any current render to finish.
         stop.cancel();
-        let source_result = tokio::task::spawn_blocking(move || match producer.join() {
-            Ok(result) => result,
-            Err(panic) => std::panic::resume_unwind(panic),
-        })
-        .await
-        .map_err(|source| Error::Task {
-            context: "rendering pages".into(),
-            source,
-        })?;
+        let rendered = producer.finish().await;
         collected?;
-        source_result?;
+        rendered?;
         Ok(RunReport {
             documents: states.into_iter().map(DocumentState::into_report).collect(),
             failed_inputs,
@@ -326,7 +280,7 @@ impl Tahweel {
                 }
                 finished = tasks.join_next(), if !tasks.is_empty() => {
                     let result = match finished {
-                        Some(Ok(page)) => states[page.document].recognized(page, &self.output, progress).await,
+                        Some(Ok(page)) => states[page.document].recognized(page, &self.planning.output, progress).await,
                         Some(Err(source)) => Err(Error::Task { context: "recognizing a page".into(), source }),
                         None => Ok(()),
                     };
@@ -336,25 +290,10 @@ impl Tahweel {
                     }
                 }
                 message = receiver.recv(), if !closed && tasks.len() < concurrency => {
-                    match message {
-                        Some(Message::Started { document, pages, texts, checkpoint }) => {
-                            states[document].started(pages, texts, checkpoint, progress);
-                            states[document].finish_if_ready(&self.output, progress).await;
-                        }
-                        Some(Message::Page { document, page, image, permit }) => {
-                            let recognizer = self.recognizer.clone();
-                            let failed = states[document].failed.clone();
-                            let stop = stop.clone();
-                            tasks.spawn(async move {
-                                let _permit = permit;
-                                let result = if stop.is_cancelled() || failed.load(std::sync::atomic::Ordering::Acquire) {
-                                    None
-                                } else { Some(recognizer.recognize(&image).await) };
-                                FinishedPage { document, page, result }
-                            });
-                        }
-                        Some(Message::Failed { document, error }) => states[document].fail(error, progress),
-                        None => closed = true,
+                    if let Some(message) = message {
+                        self.receive(message, states, &mut tasks, stop, progress).await;
+                    } else {
+                        closed = true;
                     }
                 }
             }
@@ -362,26 +301,51 @@ impl Tahweel {
         fatal.map_or(Ok(()), Err)
     }
 
-    async fn plan(&self, inputs: Vec<Input>) -> Result<(Vec<DocumentState>, Vec<FailedInput>)> {
-        let mode = self.output_mode.clone();
-        let writer = self.output.clone();
-        let recursive = self.recursive;
-        let skip_existing = self.skip_existing;
-        let reserved_inputs = self.reserved_inputs.clone();
-        tokio::task::spawn_blocking(move || {
-            state::plan(
-                &inputs,
-                recursive,
-                &mode,
-                &writer,
-                skip_existing,
-                &reserved_inputs,
-            )
-        })
-        .await
-        .map_err(|source| Error::Task {
-            context: "planning inputs".into(),
-            source,
-        })?
+    async fn receive(
+        &self,
+        message: Message,
+        states: &mut [DocumentState],
+        tasks: &mut JoinSet<FinishedPage>,
+        stop: &CancellationToken,
+        progress: &dyn Progress,
+    ) {
+        match message {
+            Message::Started {
+                document,
+                pages,
+                texts,
+                checkpoint,
+            } => {
+                states[document]
+                    .started(pages, texts, checkpoint, &self.planning.output, progress)
+                    .await;
+            }
+            Message::Page {
+                document,
+                page,
+                image,
+                permit,
+            } => {
+                let recognizer = self.recognizer.clone();
+                let failed = states[document].failed.clone();
+                let stop = stop.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    let result = if stop.is_cancelled()
+                        || failed.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        None
+                    } else {
+                        Some(recognizer.recognize(&image).await)
+                    };
+                    FinishedPage {
+                        document,
+                        page,
+                        result,
+                    }
+                });
+            }
+            Message::Failed { document, error } => states[document].fail(error, progress),
+        }
     }
 }

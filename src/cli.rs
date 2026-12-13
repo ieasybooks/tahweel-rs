@@ -270,10 +270,13 @@ mod tests {
         let Command::Convert(args) = cli.command else {
             panic!("expected conversion");
         };
+        let drive =
+            tahweel_drive::DriveConfig::new(tahweel_drive::DriveAuth::ServiceAccounts(Vec::new()));
         assert_eq!(args.language, "ar");
-        assert_eq!(args.pages.dpi, 200);
-        assert_eq!(args.drive.concurrency, 8);
-        assert_eq!(args.drive.attempts, 5);
+        assert_eq!(drive.language.as_deref(), Some(args.language.as_str()));
+        assert_eq!(args.pages.dpi, tahweel::PageOptions::default().dpi);
+        assert_eq!(args.drive.concurrency, drive.concurrency_per_account);
+        assert_eq!(args.drive.attempts, drive.max_attempts);
     }
 
     #[test]

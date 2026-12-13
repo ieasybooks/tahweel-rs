@@ -93,13 +93,13 @@ async fn start(run: Run, ui: &Ui, cancellation: CancellationToken) -> anyhow::Re
         .context("could not locate the user cache directory for checkpoints")?
         .join("tahweel/checkpoints");
     // During setup no page has been sent, so cancellation can stop immediately.
-    let recognizer = tokio::select! {
+    let (recognizer, input_files) = tokio::select! {
         biased;
         () = cancellation.cancelled() => return Ok(ExitCode::from(EXIT_INTERRUPTED)),
         result = run.drive.recognizer(ui) => result.context("setting up Google Drive")?,
     };
     let mut builder = Tahweel::builder(recognizer)
-        .reserve_input_files(run.drive.input_files()?)
+        .reserve_input_files(input_files)
         .output(run.output)
         .output_mode(run.output_mode)
         .page_options(run.pages)

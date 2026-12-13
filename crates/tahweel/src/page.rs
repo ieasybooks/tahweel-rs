@@ -81,13 +81,8 @@ pub(crate) fn read_image(
     options: &PageOptions,
     limit: Option<usize>,
 ) -> Result<PageImage> {
-    let mut image = on_white(decode_image(path, image::Limits::default())?);
-    if let Some(edge) = options.max_long_edge
-        && image.width().max(image.height()) > edge
-    {
-        image = image.resize(edge, edge, FilterType::Triangle);
-    }
-    encode_opaque(image, options, limit)
+    let image = decode_image(path, image::Limits::default())?;
+    prepare(image, options.max_long_edge, options, limit)
 }
 
 fn decode_image(path: &Path, mut limits: image::Limits) -> Result<DynamicImage> {
@@ -122,20 +117,19 @@ fn on_white(image: DynamicImage) -> DynamicImage {
     }
 }
 
-pub(crate) fn encode(
+fn prepare(
     image: DynamicImage,
-    options: &PageOptions,
-    limit: Option<usize>,
-) -> Result<PageImage> {
-    encode_opaque(on_white(image), options, limit)
-}
-
-fn encode_opaque(
-    mut image: DynamicImage,
+    max_edge: Option<u32>,
     options: &PageOptions,
     limit: Option<usize>,
 ) -> Result<PageImage> {
     const JPEG_EDGE: u32 = u16::MAX as u32;
+    let mut image = on_white(image);
+    if let Some(edge) = max_edge
+        && image.width().max(image.height()) > edge
+    {
+        image = image.resize(edge, edge, FilterType::Triangle);
+    }
     image = match options.color {
         ColorMode::Grayscale => DynamicImage::ImageLuma8(image.into_luma8()),
         ColorMode::Color => DynamicImage::ImageRgb8(image.into_rgb8()),
