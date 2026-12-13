@@ -1418,3 +1418,37 @@ async fn token_retry_rejects_an_unrepresentable_server_delay() {
         .expect("an out-of-range deadline must not suspend startup");
     assert!(matches!(result, Err(DriveError::InvalidResponse(_))));
 }
+
+#[tokio::test]
+async fn partial_export_is_never_reported_as_a_complete_page() {
+    let server = MockServer::start().await;
+    no_leftovers(&server).await;
+    tokens(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/upload/drive/v3/files"))
+        .respond_with(uploaded())
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/drive/v3/files/doc/export"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("Content-Range", "bytes 0-4/100")
+                .set_body_string("start"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/drive/v3/files/doc"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let r = DriveRecognizer::new(config(&server, &["one"]))
+        .await
+        .unwrap();
+    assert!(matches!(
+        r.recognize_page(&page()).await,
+        Err(DriveError::InvalidResponse(_))
+    ));
+}

@@ -54,6 +54,10 @@ pub(crate) async fn send(request: RequestBuilder) -> Result<Bytes, DriveError> {
         .bytes()
         .await
         .map_err(|err| DriveError::Request(err.without_url()))?;
+    // We never request ranges. A partial export must not become a completed page.
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(DriveError::InvalidResponse("partial response"));
+    }
     if status.is_success() {
         return Ok(bytes);
     }
