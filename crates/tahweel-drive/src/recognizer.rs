@@ -8,10 +8,12 @@ use tahweel::{BoxError, PageImage, Recognition, Recognizer};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::auth::Credential;
+use crate::owner::Owner;
 use crate::request::{self, Retry};
 use crate::scheduler::{Scheduler, Slot};
 use crate::{DriveAuth, DriveConfig, DriveError};
 
+const OWNER_KEY: &str = "tahweelOwner";
 const TAG_KEY: &str = "tahweel";
 const TAG_VALUE: &str = "ocr";
 
@@ -34,8 +36,8 @@ fn files_url(base: &str, segments: &[&str]) -> Url {
 ///
 /// Dropping a recognition after upload schedules a best-effort delete on the current
 /// Tokio runtime. Keep that runtime alive for cleanup; graceful callers should await
-/// in-flight recognitions. Uploads are tagged so a later client can remove files left
-/// behind by interrupted runs or lost responses once they are more than an hour old.
+/// in-flight recognitions. A later client holding the same exclusive cache lock can
+/// clean up tagged leftovers from earlier runs once they are over an hour old.
 #[derive(Clone)]
 pub struct DriveRecognizer {
     inner: Arc<Inner>,
@@ -46,6 +48,7 @@ struct Inner {
     config: DriveConfig,
     credentials: Vec<Credential>,
     scheduler: Arc<Scheduler>,
+    owner: Option<Owner>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,7 +68,7 @@ impl fmt::Debug for DriveRecognizer {
 
 impl DriveRecognizer {
     /// Validates settings and fetches an initial token for every account before any OCR.
-    /// Also attempts to delete this app's tagged files older than one hour. Cleanup
+    /// Also attempts to delete idle local owners' tagged files over an hour old. Cleanup
     /// failures are logged and do not prevent recognition.
     pub async fn new(config: DriveConfig) -> Result<Self, DriveError> {
         config.validate()?;
@@ -74,6 +77,7 @@ impl DriveRecognizer {
         let scheduler = Scheduler::new(credentials.len(), config.concurrency_per_account);
         let recognizer = Self {
             inner: Arc::new(Inner {
+                owner: Owner::acquire(&config.api_base).await,
                 client,
                 config,
                 credentials,
@@ -89,7 +93,9 @@ impl DriveRecognizer {
                     true,
                 )
                 .await?;
-            recognizer.inner.cleanup_leftovers(account).await;
+            if let Some(owner) = &recognizer.inner.owner {
+                recognizer.inner.cleanup_leftovers(account, owner).await;
+            }
         }
         Ok(recognizer)
     }
@@ -201,7 +207,7 @@ impl Inner {
     }
 
     async fn upload(self: &Arc<Self>, page: &PageImage) -> Result<UploadedFile, DriveError> {
-        let (body, content_type) = multipart(page);
+        let (body, content_type) = multipart(page, self.owner.as_ref());
         let mut request = self
             .client
             .post(files_url(&self.config.upload_base, &[]))
@@ -261,14 +267,24 @@ impl Inner {
         true
     }
 
-    async fn cleanup_leftovers(&self, account: usize) {
+    async fn cleanup_leftovers(&self, account: usize, owner: &Owner) {
+        let owners = std::iter::once(&owner.id)
+            .chain(&owner.others)
+            .collect::<Vec<_>>();
         let mut deleted = 0;
-        if let Err(error) = self.sweep_leftovers(account, &mut deleted).await {
-            tracing::warn!(
-                account = self.config.auth.account_name(account),
-                error = %error,
-                "could not list leftover Google Drive files"
-            );
+        // Keep the query bounded even after a large burst of clients.
+        for group in owners.chunks(16) {
+            if let Err(error) = self
+                .sweep_leftovers(account, owner, group, &mut deleted)
+                .await
+            {
+                tracing::warn!(
+                    account = self.config.auth.account_name(account),
+                    error = %error,
+                    "could not list leftover Google Drive files"
+                );
+                break;
+            }
         }
         if deleted > 0 {
             tracing::warn!(
@@ -279,21 +295,38 @@ impl Inner {
         }
     }
 
-    async fn sweep_leftovers(&self, account: usize, deleted: &mut usize) -> Result<(), DriveError> {
+    async fn sweep_leftovers(
+        &self,
+        account: usize,
+        owner: &Owner,
+        owners: &[&String],
+        deleted: &mut usize,
+    ) -> Result<(), DriveError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Page {
             next_page_token: Option<String>,
             #[serde(default)]
-            files: Vec<DriveFile>,
+            files: Vec<ListedFile>,
+        }
+        #[derive(Deserialize)]
+        struct ListedFile {
+            id: String,
+            #[serde(rename = "appProperties", default)]
+            properties: serde_json::Value,
         }
 
+        let scope = owners
+            .iter()
+            .map(|owner| format!("appProperties has {{ key='{OWNER_KEY}' and value='{owner}' }}"))
+            .collect::<Vec<_>>()
+            .join(" or ");
         let cutoff = (OffsetDateTime::now_utc() - time::Duration::hours(1))
             .format(&Rfc3339)
             .map_err(|_| DriveError::Config("could not format the cleanup cutoff time".into()))?;
         let query = format!(
             "appProperties has {{ key='{TAG_KEY}' and value='{TAG_VALUE}' }} \
-             and createdTime < '{cutoff}' and trashed = false"
+             and ({scope}) and createdTime < '{cutoff}' and trashed = false"
         );
         let mut page_token = None;
         let mut seen = HashSet::new();
@@ -301,7 +334,10 @@ impl Inner {
             let mut request = self
                 .client
                 .get(files_url(&self.config.api_base, &[]))
-                .query(&[("q", query.as_str()), ("fields", "nextPageToken,files(id)")]);
+                .query(&[
+                    ("q", query.as_str()),
+                    ("fields", "nextPageToken,files(id,appProperties)"),
+                ]);
             if let Some(token) = &page_token {
                 request = request.query(&[("pageToken", token)]);
             }
@@ -312,6 +348,15 @@ impl Inner {
             let page: Page = serde_json::from_slice(&bytes)
                 .map_err(|_| DriveError::InvalidResponse("invalid file list"))?;
             for file in page.files {
+                if file.properties[TAG_KEY] != TAG_VALUE {
+                    continue;
+                }
+                let Some(id) = file.properties[OWNER_KEY].as_str() else {
+                    continue;
+                };
+                let Some(_lock) = owner.cleanup_lock(id) else {
+                    continue;
+                };
                 if file.id.is_empty() {
                     return Err(DriveError::InvalidResponse(
                         "file list returned an empty ID",
@@ -389,14 +434,17 @@ impl Drop for UploadedFile {
     }
 }
 
-fn multipart(page: &PageImage) -> (Bytes, String) {
+fn multipart(page: &PageImage, owner: Option<&Owner>) -> (Bytes, String) {
     let boundary = format!("tahweel-{:032x}", rand::random::<u128>());
     let name = format!("tahweel-{:032x}", rand::random::<u128>());
-    let metadata = serde_json::json!({
+    let mut metadata = serde_json::json!({
         "name": name,
         "mimeType": "application/vnd.google-apps.document",
         "appProperties": {(TAG_KEY): TAG_VALUE},
     });
+    if let Some(owner) = owner {
+        metadata["appProperties"][OWNER_KEY] = serde_json::json!(owner.id);
+    }
     let metadata_part = format!(
         "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n"
     );
