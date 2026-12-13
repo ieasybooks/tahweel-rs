@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use tahweel::{Format, Input, OutputMode, OutputWriter, PageOptions};
+use tahweel::{Format, Input, OutputMode, OutputWriter, PageOptions, Tahweel, TahweelBuilder};
 use tahweel_drive::oauth::{self, SignIn};
 use tahweel_drive::{
     DriveAuth, DriveConfig, DriveError, DriveRecognizer, OAuthConfig, OAuthToken, ServiceAccountKey,
@@ -30,7 +30,6 @@ pub(crate) struct Run {
     pub(crate) output_mode: OutputMode,
     pub(crate) pages: PageOptions,
     pub(crate) pdfium: Option<PathBuf>,
-    pub(crate) checkpoint_label: String,
     pub(crate) recursive: bool,
     pub(crate) skip_existing: bool,
     pub(crate) quiet: bool,
@@ -162,7 +161,6 @@ impl Run {
             output_mode: args.output.mode()?,
             pages,
             pdfium: args.pages.pdfium.clone(),
-            checkpoint_label: format!("{}:{}", args.recognizer.name(), args.language),
             recursive: args.recursive,
             skip_existing: args.output.skip_existing,
             quiet: args.quiet,
@@ -251,51 +249,54 @@ fn decode_separator(value: &str) -> String {
 }
 
 impl Drive {
-    /// Load credentials and get the first token before any input is rendered.
-    pub(crate) async fn recognizer(
-        &self,
-        ui: &Ui,
-    ) -> anyhow::Result<(DriveRecognizer, Vec<PathBuf>)> {
-        match &self.credentials {
+    /// Bind the checkpoint identity and protected credential files to this recognizer.
+    pub(crate) async fn builder(&self, ui: &Ui) -> anyhow::Result<TahweelBuilder> {
+        let (kind, recognizer, files) = match &self.credentials {
             Credentials::ServiceAccounts(paths) => {
                 let keys = paths
                     .iter()
                     .map(ServiceAccountKey::from_file)
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok((
-                    DriveRecognizer::new(self.config(DriveAuth::ServiceAccounts(keys))).await?,
+                let config = self.config(DriveAuth::ServiceAccounts(keys));
+                (
+                    Recognizer::DriveServiceAccount,
+                    DriveRecognizer::new(config).await?,
                     paths.clone(),
-                ))
+                )
             }
             Credentials::OAuth(path) => {
                 let path = match path {
                     Some(path) => path.clone(),
                     None => oauth::default_token_path()?,
                 };
-                let (token, saved) = match OAuthToken::load(&path) {
-                    Ok(token) => (token, true),
-                    Err(DriveError::Io { source, .. })
-                        if source.kind() == std::io::ErrorKind::NotFound =>
-                    {
-                        (self.sign_in(&path, ui).await?, false)
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                match DriveRecognizer::new(self.config(DriveAuth::OAuth(token))).await {
-                    Ok(recognizer) => Ok((recognizer, vec![path])),
-                    Err(DriveError::Authentication(_) | DriveError::CredentialsRejected)
-                        if saved =>
-                    {
-                        ui.line("Google rejected the saved sign-in; sign in again.");
-                        let token = self.sign_in(&path, ui).await?;
-                        Ok((
-                            DriveRecognizer::new(self.config(DriveAuth::OAuth(token))).await?,
-                            vec![path],
-                        ))
-                    }
-                    Err(error) => Err(error.into()),
-                }
+                (
+                    Recognizer::DriveOauth,
+                    self.oauth_recognizer(&path, ui).await?,
+                    vec![path],
+                )
             }
+        };
+        let language = self.language.as_deref().unwrap_or("auto");
+        Ok(Tahweel::builder(recognizer)
+            .reserve_input_files(files)
+            .checkpoint_label(format!("{}:{language}", kind.name())))
+    }
+
+    async fn oauth_recognizer(&self, path: &Path, ui: &Ui) -> anyhow::Result<DriveRecognizer> {
+        let (token, saved) = match OAuthToken::load(path) {
+            Ok(token) => (token, true),
+            Err(DriveError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                (self.sign_in(path, ui).await?, false)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        match DriveRecognizer::new(self.config(DriveAuth::OAuth(token))).await {
+            Err(DriveError::Authentication(_) | DriveError::CredentialsRejected) if saved => {
+                ui.line("Google rejected the saved sign-in; sign in again.");
+                let token = self.sign_in(path, ui).await?;
+                Ok(DriveRecognizer::new(self.config(DriveAuth::OAuth(token))).await?)
+            }
+            result => Ok(result?),
         }
     }
 
