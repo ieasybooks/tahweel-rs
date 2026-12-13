@@ -1497,3 +1497,40 @@ async fn partial_token_response_does_not_reject_the_credentials() {
     let result = DriveRecognizer::new(config(&server, &["one"])).await;
     assert!(matches!(result, Err(DriveError::InvalidResponse(_))));
 }
+
+#[tokio::test]
+async fn truncated_rate_limit_body_keeps_its_retry_budget_and_delay() {
+    let (base, server) = transport::server(vec![
+        transport::response(
+            200,
+            r#"{"access_token":"access","expires_in":3600,"token_type":"Bearer"}"#,
+        ),
+        transport::response(200, r#"{"files":[]}"#),
+        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{".to_vec(),
+        transport::response(200, r#"{"id":"doc"}"#),
+        transport::response(200, "recognized text"),
+        transport::response(204, ""),
+    ])
+    .await;
+    let unused = MockServer::start().await;
+    let mut cfg = config(&unused, &["one"]);
+    cfg.api_base.clone_from(&base);
+    cfg.upload_base = format!("{base}/upload");
+    cfg.token_url = format!("{base}/token");
+    cfg.max_attempts = 1;
+    let recognizer = DriveRecognizer::new(cfg).await.unwrap();
+
+    let started = Instant::now();
+    let result = recognizer.recognize_page(&page()).await.unwrap();
+    assert_eq!(result.text, "recognized text");
+    assert!(started.elapsed() >= Duration::from_millis(990));
+    assert_eq!(
+        server
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with("POST /upload/"))
+            .count(),
+        2
+    );
+}

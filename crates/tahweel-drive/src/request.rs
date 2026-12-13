@@ -50,18 +50,24 @@ pub(crate) async fn send(request: RequestBuilder) -> Result<Bytes, DriveError> {
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(parse_retry_after);
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|err| DriveError::Request(err.without_url()))?;
     // We never request ranges. A partial export must not become a completed page.
     if status == reqwest::StatusCode::PARTIAL_CONTENT {
         return Err(DriveError::InvalidResponse("partial response"));
     }
     if status.is_success() {
-        return Ok(bytes);
+        return response
+            .bytes()
+            .await
+            .map_err(|err| DriveError::Request(err.without_url()));
     }
-    let detail = serde_json::from_slice::<Envelope>(&bytes).map_or_default(|v| v.error);
+    // Error bodies supply optional details. A truncated body cannot invalidate
+    // the status and Retry-After already received in the headers.
+    let detail = response
+        .bytes()
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Envelope>(&bytes).ok())
+        .map_or_default(|v| v.error);
     Err(DriveError::Status {
         status: status.as_u16(),
         reasons: detail.errors.into_iter().map(|v| v.reason).collect(),
