@@ -81,25 +81,34 @@ pub(crate) fn read_image(
     options: &PageOptions,
     limit: Option<usize>,
 ) -> Result<PageImage> {
-    let read_error = |source| Error::io(format!("reading {}", path.display()), source);
-    let reader = ImageReader::open(path)
-        .map_err(read_error)?
-        .with_guessed_format()
-        .map_err(read_error)?;
-    let image_error = |source| Error::Image {
-        context: format!("decoding {}", path.display()),
-        source,
-    };
-    let mut decoder = reader.into_decoder().map_err(image_error)?;
-    let orientation = decoder.orientation().map_err(image_error)?;
-    let mut image = DynamicImage::from_decoder(decoder).map_err(image_error)?;
-    image.apply_orientation(orientation);
+    let mut image = decode_image(path, image::Limits::default())?;
     if let Some(edge) = options.max_long_edge
         && image.width().max(image.height()) > edge
     {
         image = image.resize(edge, edge, FilterType::Triangle);
     }
     encode(image, options, limit)
+}
+
+fn decode_image(path: &Path, mut limits: image::Limits) -> Result<DynamicImage> {
+    let read_error = |source| Error::io(format!("reading {}", path.display()), source);
+    let mut reader = ImageReader::open(path)
+        .map_err(read_error)?
+        .with_guessed_format()
+        .map_err(read_error)?;
+    reader.limits(limits.clone());
+    let image_error = |source| Error::Image {
+        context: format!("decoding {}", path.display()),
+        source,
+    };
+    let mut decoder = reader.into_decoder().map_err(image_error)?;
+    // into_decoder leaves the decoded pixel buffer out of the allocation budget.
+    limits.reserve(decoder.total_bytes()).map_err(image_error)?;
+    decoder.set_limits(limits).map_err(image_error)?;
+    let orientation = decoder.orientation().map_err(image_error)?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(image_error)?;
+    image.apply_orientation(orientation);
+    Ok(image)
 }
 
 pub(crate) fn encode(
@@ -207,3 +216,25 @@ fn encode_once(image: &DynamicImage, encoding: ImageEncoding) -> Result<PageImag
 mod pdf;
 
 pub(crate) use pdf::{load_pdfium, render_pdf};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoded_pixels_must_fit_the_allocation_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("solid.png");
+        image::RgbImage::new(1024, 512).save(&path).unwrap();
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(1024 * 1024);
+        assert!(std::fs::metadata(&path).unwrap().len() < 1024 * 1024);
+        assert!(matches!(
+            decode_image(&path, limits),
+            Err(Error::Image {
+                source: image::ImageError::Limits(_),
+                ..
+            })
+        ));
+    }
+}
