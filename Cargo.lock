@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "tahweel"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "dunce",
@@ -2082,7 +2082,7 @@ dependencies = [
 
 [[package]]
 name = "tahweel-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -2108,7 +2108,7 @@ dependencies = [
 
 [[package]]
 name = "tahweel-drive"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
