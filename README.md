@@ -71,9 +71,9 @@ An empty format list keeps the recognized pages in memory instead of writing fil
 ## Documentation
 
 - [User guide](https://github.com/ieasybooks/tahweel-rs/blob/main/docs/guide.md): sign-in, output layouts, resuming, defaults and library examples.
-- [Defaults evaluation](docs/benchmarks/defaults-2026-10-25.md): Arabic page accuracy, image sizing and Drive request measurements.
-- [CLI reference](docs/cli.md): every option, example and exit code. Also available through `tahweel --help`.
-- [Man page](docs/tahweel.1): included in release archives.
+- [Defaults evaluation](https://github.com/ieasybooks/tahweel-rs/blob/main/docs/benchmarks/defaults-2026-10-25.md): Arabic page accuracy, image sizing and Drive request measurements.
+- [CLI reference](https://github.com/ieasybooks/tahweel-rs/blob/main/docs/cli.md): every option, example and exit code. Also available through `tahweel --help`.
+- [Man page](https://github.com/ieasybooks/tahweel-rs/blob/main/docs/tahweel.1): included in release archives.
 - API documentation: [`tahweel`](https://docs.rs/tahweel) and [`tahweel-drive`](https://docs.rs/tahweel-drive).
 
 Install shell completions, then follow any printed setup instructions (replace `zsh` with your shell):
@@ -96,7 +96,7 @@ cargo test --workspace --locked
 cargo deny --locked check
 ```
 
-Tests use local Drive mocks; PDF tests use `TAHWEEL_TEST_PDFIUM` and skip when it is unset. After changing CLI declarations, regenerate the CLI reference with `sh scripts/cli-docs.sh`; CI checks that it is current. See [AGENTS.md](AGENTS.md) for project conventions.
+Tests use local Drive mocks; PDF tests use `TAHWEEL_TEST_PDFIUM` and skip when it is unset. After changing CLI declarations, regenerate the CLI reference with `sh scripts/cli-docs.sh`; CI checks that it is current. See [AGENTS.md](https://github.com/ieasybooks/tahweel-rs/blob/main/AGENTS.md) for project conventions.
 
 ## License
 

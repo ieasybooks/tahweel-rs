@@ -1063,3 +1063,159 @@ async fn unsupported_pdf_dimensions_fail_before_bitmap_allocation_or_recognition
             if matches!(source.as_ref(), Error::PageDimensions { .. })))
     );
 }
+
+#[tokio::test]
+async fn failed_explicit_inputs_cannot_be_replaced_by_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("notes.txt");
+    let page = dir.path().join("notes.png");
+    fs::write(&original, "original notes").unwrap();
+    image(&page, 20, 10);
+    let pipeline = Tahweel::builder(Fake::new(1))
+        .output(OutputWriter::new().formats([Format::Txt]))
+        .build();
+    let report = pipeline
+        .run([Input::from(page), Input::from(&original)], &NoProgress)
+        .await
+        .unwrap();
+    assert_eq!(report.failed_inputs.len(), 1);
+    assert_eq!(fs::read_to_string(&original).unwrap(), "original notes");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("notes-2.txt")).unwrap(),
+        "page width 20"
+    );
+}
+
+#[test]
+fn output_and_checkpoint_writes_progress_with_one_blocking_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = images(dir.path(), 8);
+    let pipeline = Tahweel::builder(Fake::new(1))
+        .output(OutputWriter::new().formats([Format::Txt]))
+        .checkpoints(dir.path().join("checkpoints"))
+        .build();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let result = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), pipeline.run(inputs, &NoProgress)).await
+    });
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    let report = result
+        .expect("page producer blocked output writers")
+        .unwrap();
+    assert_eq!(report.documents.len(), 8);
+    assert_eq!(report.failures(), 0);
+    assert!(dir.path().join("007.txt").is_file());
+}
+
+#[tokio::test]
+async fn invisible_rgb_does_not_change_resized_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = [0, 255].map(|hidden| {
+        let path = dir.path().join(format!("text-{hidden}.png"));
+        image::RgbaImage::from_fn(4, 2, |x, _| {
+            if x % 2 == 0 {
+                image::Rgba([0, 0, 0, 255])
+            } else {
+                image::Rgba([hidden, hidden, hidden, 0])
+            }
+        })
+        .save(&path)
+        .unwrap();
+        Input::from(path)
+    });
+    let mut options = PageOptions::default();
+    options.max_long_edge = Some(2);
+    let mut fake = Fake::new(1);
+    fake.capture = true;
+    let fake = Arc::new(fake);
+    let report = memory_pipeline(fake.clone())
+        .page_options(options)
+        .build()
+        .run(inputs, &NoProgress)
+        .await
+        .unwrap();
+    assert_eq!(report.failures(), 0);
+    let seen = fake.seen.lock().unwrap();
+    assert_eq!(seen[0], seen[1]);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn long_stems_fit_all_extensions_and_collision_suffixes_on_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::new(1));
+    let pipeline = Tahweel::builder(fake.clone()).skip_existing(true).build();
+    for stem in ["a".repeat(251), format!("{}x", "ك".repeat(125))] {
+        let path = dir.path().join(format!("{stem}.png"));
+        image(&path, 18, 9);
+        let inputs = [Input::from(&path), Input::from(&path)];
+        let report = pipeline.run(inputs.clone(), &NoProgress).await.unwrap();
+        assert_eq!(report.failures(), 0, "{report:?}");
+        for doc in &report.documents {
+            let DocumentStatus::Converted { outputs, .. } = &doc.status else {
+                panic!("missing document")
+            };
+            assert_eq!(outputs.len(), 3);
+            assert!(outputs.iter().all(|path| path.is_file()));
+        }
+        assert_ne!(
+            report.documents[0].document.id,
+            report.documents[1].document.id
+        );
+        let retry = pipeline.run(inputs, &NoProgress).await.unwrap();
+        assert!(
+            retry
+                .documents
+                .iter()
+                .all(|doc| matches!(doc.status, DocumentStatus::Skipped))
+        );
+    }
+    assert_eq!(fake.starts.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn oversized_png_beyond_jpeg_dimensions_is_shrunk_before_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wide.png");
+    let width = u32::from(u16::MAX) + 1;
+    image::GrayImage::from_fn(width, 8, |x, y| {
+        image::Luma([(x
+            .wrapping_mul(2_654_435_761)
+            .wrapping_mul(x.wrapping_add(y)))
+        .to_le_bytes()[3]])
+    })
+    .save(&path)
+    .unwrap();
+    let mut options = PageOptions::default();
+    options.max_long_edge = None;
+    for (encoding, limit, format) in [
+        (ImageEncoding::Png, 1_000_000, ImageFormat::Png),
+        (ImageEncoding::Png, 12_000, ImageFormat::Jpeg),
+        (
+            ImageEncoding::Jpeg { quality: 90 },
+            12_000,
+            ImageFormat::Jpeg,
+        ),
+    ] {
+        options.encoding = encoding;
+        let mut fake = Fake::new(1);
+        fake.capture = true;
+        fake.limit = Some(limit);
+        let fake = Arc::new(fake);
+        let report = memory_pipeline(fake.clone())
+            .page_options(options.clone())
+            .build()
+            .run([Input::from(&path)], &NoProgress)
+            .await
+            .unwrap();
+        assert_eq!(report.failures(), 0, "{report:?}");
+        let seen = fake.seen.lock().unwrap();
+        assert_eq!(seen[0].format, format);
+        assert_eq!(seen[0].width == width, format == ImageFormat::Png);
+        assert!(seen[0].data.len() <= limit);
+    }
+}

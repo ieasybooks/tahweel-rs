@@ -1345,3 +1345,155 @@ async fn transport_retries_stop_at_the_attempt_limit() {
         assert_eq!(server.await.unwrap().len(), 3);
     }
 }
+
+#[tokio::test]
+async fn startup_stops_on_a_cleanup_pagination_cycle_and_still_recognizes() {
+    let server = MockServer::start().await;
+    tokens(&server).await;
+    success(&server).await;
+    no_leftovers(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/drive/v3/files"))
+        .respond_with(|request: &Request| {
+            let next = if request
+                .url
+                .query_pairs()
+                .any(|(k, v)| k == "pageToken" && v == "a")
+            {
+                "b"
+            } else {
+                "a"
+            };
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"nextPageToken":next}))
+        })
+        // Bound the mock even if the client follows the cycle.
+        .up_to_n_times(4)
+        .expect(3)
+        .mount(&server)
+        .await;
+    let r = DriveRecognizer::new(config(&server, &["one"]))
+        .await
+        .unwrap();
+    assert_eq!(r.recognize_page(&page()).await.unwrap().text, "نص\nعربي");
+}
+
+#[tokio::test]
+async fn retry_after_still_holds_the_account_when_page_attempts_run_out() {
+    let server = MockServer::start().await;
+    no_leftovers(&server).await;
+    tokens(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/upload/drive/v3/files"))
+        .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "1"))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    success(&server).await;
+    let mut cfg = config(&server, &["one"]);
+    cfg.max_attempts = 1;
+    let r = DriveRecognizer::new(cfg).await.unwrap();
+    let start = Instant::now();
+    assert!(matches!(
+        r.recognize_page(&page()).await,
+        Err(DriveError::Status { status: 503, .. })
+    ));
+    r.recognize_page(&page()).await.unwrap();
+    assert!(start.elapsed() >= Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn token_retry_rejects_an_unrepresentable_server_delay() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", u64::MAX.to_string()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let cfg = config(&server, &["one"]);
+    let result = tokio::time::timeout(Duration::from_secs(2), DriveRecognizer::new(cfg))
+        .await
+        .expect("an out-of-range deadline must not suspend startup");
+    assert!(matches!(result, Err(DriveError::InvalidResponse(_))));
+}
+
+#[tokio::test]
+async fn partial_export_is_never_reported_as_a_complete_page() {
+    let server = MockServer::start().await;
+    no_leftovers(&server).await;
+    tokens(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/upload/drive/v3/files"))
+        .respond_with(uploaded())
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/drive/v3/files/doc/export"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("Content-Range", "bytes 0-4/100")
+                .set_body_string("start"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/drive/v3/files/doc"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let r = DriveRecognizer::new(config(&server, &["one"]))
+        .await
+        .unwrap();
+    assert!(matches!(
+        r.recognize_page(&page()).await,
+        Err(DriveError::InvalidResponse(_))
+    ));
+}
+
+#[tokio::test]
+async fn disabling_an_account_releases_uploads_waiting_for_its_retry_after() {
+    let server = MockServer::start().await;
+    no_leftovers(&server).await;
+    tokens(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/upload/drive/v3/files"))
+        .respond_with(failure(403, "storageQuotaExceeded").set_delay(Duration::from_millis(100)))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/upload/drive/v3/files"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "60"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let r = DriveRecognizer::new(config(&server, &["one"]))
+        .await
+        .unwrap();
+    let image = page();
+    let (a, b) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(r.recognize_page(&image), r.recognize_page(&image))
+    })
+    .await
+    .expect("neither upload can retry on the disabled account");
+    assert!(matches!(a, Err(DriveError::NoAccounts)));
+    assert!(matches!(b, Err(DriveError::NoAccounts)));
+}
+
+#[tokio::test]
+async fn partial_token_response_does_not_reject_the_credentials() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(206).set_body_string("{"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let result = DriveRecognizer::new(config(&server, &["one"])).await;
+    assert!(matches!(result, Err(DriveError::InvalidResponse(_))));
+}

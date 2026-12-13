@@ -1057,3 +1057,78 @@ async fn missing_and_rejected_saved_sign_ins_use_the_loopback_flow() {
         assert_round_trips(&server, 1).await;
     }
 }
+
+#[tokio::test]
+async fn json_output_keeps_the_active_drive_file_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key.json");
+    write_key(&key);
+    let original = fs::read(&key).unwrap();
+    write_image(&dir.path().join("key.png"));
+    let server = mock_drive().await;
+    let mut cmd = service_command(dir.path(), &server);
+    cmd.args(["key.png", "-f", "json"]);
+    success(&run(cmd).await);
+    assert_eq!(fs::read(&key).unwrap(), original);
+    assert!(dir.path().join("key-2.json").is_file());
+}
+
+#[tokio::test]
+async fn skip_existing_never_counts_the_active_oauth_file_as_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("scan.json");
+    tahweel_drive::OAuthToken::new("mock-access", "mock-refresh", Duration::from_secs(3600))
+        .unwrap()
+        .save(&token)
+        .unwrap();
+    write_image(&dir.path().join("scan.png"));
+    let server = mock_drive().await;
+    let mut cmd = isolated_command(dir.path());
+    cmd.args([
+        "scan.png",
+        "-f",
+        "json",
+        "--skip-existing",
+        "--recognizer",
+        "drive-oauth",
+        "--drive-test-url",
+        &server.uri(),
+        "--drive-token",
+    ])
+    .arg(&token);
+    success(&run(cmd).await);
+    assert!(dir.path().join("scan-2.json").is_file());
+    assert!(tahweel_drive::OAuthToken::load(&token).is_ok());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_output_streams_preserve_exit_status_instead_of_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let full = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap()
+    };
+    let preview = isolated_command(dir.path())
+        .args(["completions", "bash", "--install", "--dry-run"])
+        .stdout(full())
+        .output()
+        .unwrap();
+    let setup = isolated_command(dir.path())
+        .args([
+            "scan.png",
+            "--recognizer",
+            "drive-service-account",
+            "--service-account",
+            "missing.json",
+        ])
+        .stderr(full())
+        .output()
+        .unwrap();
+    assert_eq!(
+        (preview.status.code(), setup.status.code()),
+        (Some(1), Some(1))
+    );
+}

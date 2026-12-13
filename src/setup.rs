@@ -251,6 +251,14 @@ fn decode_separator(value: &str) -> String {
 }
 
 impl Drive {
+    pub(crate) fn input_files(&self) -> anyhow::Result<Vec<PathBuf>> {
+        Ok(match &self.credentials {
+            Credentials::ServiceAccounts(paths) => paths.clone(),
+            Credentials::OAuth(Some(path)) => vec![path.clone()],
+            Credentials::OAuth(None) => vec![oauth::default_token_path()?],
+        })
+    }
+
     /// Load credentials and get the first token before any input is rendered.
     pub(crate) async fn recognizer(&self, ui: &Ui) -> anyhow::Result<DriveRecognizer> {
         match &self.credentials {

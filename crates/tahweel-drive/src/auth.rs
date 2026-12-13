@@ -127,6 +127,7 @@ struct TokenState {
     token: Option<AccessToken>,
     oauth: Option<OAuthToken>,
     generation: u64,
+    pending_save: bool,
     rejected: bool,
 }
 
@@ -182,6 +183,7 @@ impl Credential {
                 token: None,
                 oauth: None,
                 generation: 0,
+                pending_save: false,
                 rejected: false,
             })),
         }
@@ -206,6 +208,7 @@ impl Credential {
                 token: Some(access),
                 oauth: Some(token),
                 generation: 0,
+                pending_save: false,
                 rejected: false,
             })),
         })
@@ -235,22 +238,22 @@ impl Credential {
         if state.rejected {
             return Err(DriveError::CredentialsRejected);
         }
-        if let Some(token) = &state.token
-            && token.refresh_at > Instant::now()
-            && rejected_generation != Some(state.generation)
+        if rejected_generation == Some(state.generation)
+            || state
+                .token
+                .as_ref()
+                .is_none_or(|token| token.refresh_at <= Instant::now())
         {
-            return Ok(Token {
-                value: token.value.clone(),
-                generation: state.generation,
-            });
+            let result = self.refresh(client, config, &mut state).await;
+            if let Err(error) = &result {
+                state.rejected = remember_rejection && error.is_run_level();
+            }
+            state.token = Some(result?);
+            state.generation += 1;
+            state.pending_save = state.oauth.as_ref().is_some_and(OAuthToken::has_path);
         }
-        let result = self.refresh(client, config, &mut state).await;
-        if let Err(error) = &result {
-            state.rejected = remember_rejection && error.is_run_level();
-        }
-        state.token = Some(result?);
-        state.generation += 1;
-        if state.oauth.as_ref().is_some_and(OAuthToken::has_path) {
+        // A failed write must not discard a rotated token or let the next caller skip its save.
+        if state.pending_save {
             // The blocking write owns the mutex guard. Dropping this caller cannot start a
             // second refresh whose token file might otherwise be overwritten by this write.
             state = tokio::task::spawn_blocking(move || {
@@ -259,6 +262,7 @@ impl Credential {
                     .as_mut()
                     .expect("OAuth credential owns an OAuth token")
                     .save_current()?;
+                state.pending_save = false;
                 Ok::<_, DriveError>(state)
             })
             .await
@@ -268,7 +272,7 @@ impl Credential {
             value: state
                 .token
                 .as_ref()
-                .expect("token was refreshed")
+                .expect("a cached or refreshed token is available")
                 .value
                 .clone(),
             generation: state.generation,

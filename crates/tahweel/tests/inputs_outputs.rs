@@ -394,3 +394,25 @@ fn writer_replaces_outputs_and_cleans_temporary_files_on_failure() {
     );
     assert!(!dir.path().join("unused").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn long_output_names_keep_their_distinct_tails_and_match_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let outputs = OutputWriter::new();
+    let prefix = "k".repeat(250);
+    let names = [format!("{prefix}1"), format!("{prefix}2")];
+    for name in &names {
+        let files = outputs
+            .write(dir.path(), name, std::slice::from_ref(name))
+            .unwrap();
+        assert_eq!(files, outputs.outputs(dir.path(), name));
+        assert!(outputs.exists(dir.path(), name));
+    }
+    for name in &names {
+        assert_eq!(
+            fs::read_to_string(&outputs.outputs(dir.path(), name)[0]).unwrap(),
+            *name
+        );
+    }
+}

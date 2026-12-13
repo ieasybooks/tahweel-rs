@@ -99,10 +99,6 @@ impl Scheduler {
         }
     }
 
-    pub(crate) fn enabled(&self, index: usize) -> bool {
-        self.lock().lanes[index].enabled
-    }
-
     /// Grow by one after `limit` consecutive successful HTTP attempts on this lane.
     pub(crate) fn succeeded(&self, index: usize) {
         let mut state = self.lock();
@@ -167,9 +163,7 @@ impl Scheduler {
     }
 
     pub(crate) fn hold(&self, index: usize, delay: Duration) -> Result<(), DriveError> {
-        let until = Instant::now()
-            .checked_add(delay)
-            .ok_or(DriveError::InvalidResponse("retry delay is out of range"))?;
+        let until = crate::request::retry_deadline(delay)?;
         let mut state = self.lock();
         state.lanes[index].held_until = state.lanes[index].held_until.max(until);
         drop(state);
@@ -177,14 +171,26 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Existing uploaded files still need export/delete when their lane was disabled.
-    pub(crate) async fn wait_hold(&self, index: usize) {
+    /// Return false when an upload should release its slot and acquire another lane.
+    /// Existing files still need export and deletion, even on a disabled lane.
+    pub(crate) async fn wait_ready(&self, index: usize, upload: bool, earliest: Instant) -> bool {
         loop {
-            let until = self.lock().lanes[index].held_until;
+            let changed = self.changed.notified();
+            let until = {
+                let state = self.lock();
+                let lane = &state.lanes[index];
+                if upload && (!lane.enabled || state.credentials_rejected) {
+                    return false;
+                }
+                lane.held_until.max(earliest)
+            };
             if until <= Instant::now() {
-                return;
+                return true;
             }
-            tokio::time::sleep_until(until).await;
+            tokio::select! {
+                () = changed, if upload => {},
+                () = tokio::time::sleep_until(until) => {},
+            }
         }
     }
 }

@@ -73,7 +73,9 @@ impl Checkpoint {
         std::fs::create_dir_all(directory)
             .map_err(|source| Error::io(format!("creating {}", directory.display()), source))?;
         let loaded = match std::fs::File::open(&path) {
-            Ok(file) => load(BufReader::new(file), pages),
+            Ok(file) => load(BufReader::new(file), &path, pages).map_err(|source| {
+                Error::io(format!("reading checkpoint {}", path.display()), source)
+            })?,
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => None,
             Err(source) => {
                 return Err(Error::io(
@@ -166,22 +168,87 @@ impl Checkpoint {
     }
 }
 
-fn load(reader: impl BufRead, pages: usize) -> Option<BTreeMap<usize, String>> {
+fn load(
+    mut reader: impl BufRead,
+    path: &Path,
+    pages: usize,
+) -> std::io::Result<Option<BTreeMap<usize, String>>> {
     let mut loaded = BTreeMap::new();
-    for line in reader.lines() {
-        let record: Record = serde_json::from_str(&line.ok()?).ok()?;
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        let Ok(record) = serde_json::from_slice::<Record>(&line) else {
+            return Ok(None);
+        };
         if record.page == 0 || record.page > pages {
-            return None;
+            return Ok(None);
         }
         // Repeated inputs can share a checkpoint; the latest recognized text wins.
         loaded.insert(record.page, record.text);
+        if !line.ends_with(b"\n") {
+            // A complete last record may have lost its delimiter during shutdown.
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)?
+                .write_all(b"\n")?;
+            break;
+        }
+        line.clear();
     }
-    Some(loaded)
+    Ok(Some(loaded))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn appending_after_a_missing_final_newline_preserves_both_pages() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("input.png");
+        std::fs::write(&input, b"source").unwrap();
+        let directory = root.path().join("checkpoints");
+        let access = Arc::default();
+        let open = || {
+            Checkpoint::open(
+                &directory,
+                &input,
+                &PageOptions::default(),
+                "fake",
+                2,
+                &access,
+            )
+            .unwrap()
+        };
+        let (checkpoint, _) = open();
+        std::fs::write(&checkpoint.path, br#"{"page":1,"text":"first"}"#).unwrap();
+        let (checkpoint, first) = open();
+        assert_eq!(first[&1], "first");
+        checkpoint.append(2, "second").await.unwrap();
+        let (_, resumed) = open();
+        assert_eq!(
+            resumed,
+            BTreeMap::from([(1, "first".into()), (2, "second".into())])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_read_errors_do_not_trigger_truncation() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("input.png");
+        std::fs::write(&input, b"source").unwrap();
+        let options = PageOptions::default();
+        let access = Arc::default();
+        let directory = root.path().join("cp");
+        let open = || Checkpoint::open(&directory, &input, &options, "fake", 2, &access);
+        let (checkpoint, _) = open().unwrap();
+        std::fs::remove_file(&checkpoint.path).unwrap();
+        std::fs::create_dir(&checkpoint.path).unwrap();
+        let error = open().unwrap_err();
+        assert!(
+            matches!(error, Error::Io { ref context, .. } if context.starts_with("reading checkpoint")),
+            "{error}"
+        );
+    }
 
     #[test]
     fn repeated_inputs_wait_for_a_complete_record_before_loading() {

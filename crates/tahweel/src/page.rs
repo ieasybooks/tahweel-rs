@@ -81,43 +81,78 @@ pub(crate) fn read_image(
     options: &PageOptions,
     limit: Option<usize>,
 ) -> Result<PageImage> {
-    let read_error = |source| Error::io(format!("reading {}", path.display()), source);
-    let reader = ImageReader::open(path)
-        .map_err(read_error)?
-        .with_guessed_format()
-        .map_err(read_error)?;
-    let image_error = |source| Error::Image {
-        context: format!("decoding {}", path.display()),
-        source,
-    };
-    let mut decoder = reader.into_decoder().map_err(image_error)?;
-    let orientation = decoder.orientation().map_err(image_error)?;
-    let mut image = DynamicImage::from_decoder(decoder).map_err(image_error)?;
-    image.apply_orientation(orientation);
+    let mut image = on_white(decode_image(path, image::Limits::default())?);
     if let Some(edge) = options.max_long_edge
         && image.width().max(image.height()) > edge
     {
         image = image.resize(edge, edge, FilterType::Triangle);
     }
-    encode(image, options, limit)
+    encode_opaque(image, options, limit)
 }
 
-pub(crate) fn encode(
-    mut image: DynamicImage,
-    options: &PageOptions,
-    limit: Option<usize>,
-) -> Result<PageImage> {
+fn decode_image(path: &Path, mut limits: image::Limits) -> Result<DynamicImage> {
+    let read_error = |source| Error::io(format!("reading {}", path.display()), source);
+    let mut reader = ImageReader::open(path)
+        .map_err(read_error)?
+        .with_guessed_format()
+        .map_err(read_error)?;
+    reader.limits(limits.clone());
+    let image_error = |source| Error::Image {
+        context: format!("decoding {}", path.display()),
+        source,
+    };
+    let mut decoder = reader.into_decoder().map_err(image_error)?;
+    // into_decoder leaves the decoded pixel buffer out of the allocation budget.
+    limits.reserve(decoder.total_bytes()).map_err(image_error)?;
+    decoder.set_limits(limits).map_err(image_error)?;
+    let orientation = decoder.orientation().map_err(image_error)?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(image_error)?;
+    image.apply_orientation(orientation);
+    Ok(image)
+}
+
+fn on_white(image: DynamicImage) -> DynamicImage {
     if image.color().has_alpha() {
         let mut background =
             image::RgbaImage::from_pixel(image.width(), image.height(), image::Rgba([255; 4]));
         image::imageops::overlay(&mut background, &image, 0, 0);
-        image = DynamicImage::ImageRgba8(background);
+        DynamicImage::ImageRgba8(background)
+    } else {
+        image
     }
+}
+
+pub(crate) fn encode(
+    image: DynamicImage,
+    options: &PageOptions,
+    limit: Option<usize>,
+) -> Result<PageImage> {
+    encode_opaque(on_white(image), options, limit)
+}
+
+fn encode_opaque(
+    mut image: DynamicImage,
+    options: &PageOptions,
+    limit: Option<usize>,
+) -> Result<PageImage> {
+    const JPEG_EDGE: u32 = u16::MAX as u32;
     image = match options.color {
         ColorMode::Grayscale => DynamicImage::ImageLuma8(image.into_luma8()),
         ColorMode::Color => DynamicImage::ImageRgb8(image.into_rgb8()),
     };
-    let page = encode_once(&image, options.encoding)?;
+    // Keep any PNG that fits. Only JPEG requires both dimensions to fit in u16.
+    let mut encoding = options.encoding;
+    if image.width().max(image.height()) > JPEG_EDGE {
+        if options.encoding == ImageEncoding::Png {
+            let png = encode_once(&image, ImageEncoding::Png)?;
+            if limit.is_none_or(|max| png.data.len() <= max) {
+                return Ok(png);
+            }
+            encoding = ImageEncoding::Jpeg { quality: 95 };
+        }
+        image = image.resize(JPEG_EDGE, JPEG_EDGE, FilterType::Triangle);
+    }
+    let page = encode_once(&image, encoding)?;
     let Some(limit) = limit else {
         return Ok(page);
     };
@@ -128,7 +163,7 @@ pub(crate) fn encode(
     drop(page);
     // Preserve dimensions first; never raise a caller's starting JPEG quality.
     for quality in [95, 85, 75, 60] {
-        if let ImageEncoding::Jpeg { quality: initial } = options.encoding
+        if let ImageEncoding::Jpeg { quality: initial } = encoding
             && quality >= initial
         {
             continue;
@@ -207,3 +242,25 @@ fn encode_once(image: &DynamicImage, encoding: ImageEncoding) -> Result<PageImag
 mod pdf;
 
 pub(crate) use pdf::{load_pdfium, render_pdf};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoded_pixels_must_fit_the_allocation_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("solid.png");
+        image::RgbImage::new(1024, 512).save(&path).unwrap();
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(1024 * 1024);
+        assert!(std::fs::metadata(&path).unwrap().len() < 1024 * 1024);
+        assert!(matches!(
+            decode_image(&path, limits),
+            Err(Error::Image {
+                source: image::ImageError::Limits(_),
+                ..
+            })
+        ));
+    }
+}
