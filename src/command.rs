@@ -50,7 +50,10 @@ fn print_exit(exit: &Exit) -> ExitCode {
         Ok(()) => ExitCode::from(u8::try_from(exit.code).unwrap_or(1)),
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: writing CLI output: {error}");
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "error: writing CLI output: {error}"
+            );
             ExitCode::FAILURE
         }
     }
@@ -67,9 +70,10 @@ pub(crate) fn completions(args: &Completions) -> anyhow::Result<()> {
         return Ok(());
     }
     let env = Env::from_process();
+    let mut out = io::stdout().lock();
     let plan = if args.dry_run {
         let plan = Cli::completion_install_plan(shell, &env)?;
-        println!("Would install completions to {}", plan.path.display());
+        writeln!(out, "Would install completions to {}", plan.path.display())?;
         plan
     } else {
         let installed = Cli::install_completion(shell, &env, OnForeign::Refuse)?;
@@ -78,14 +82,14 @@ pub(crate) fn completions(args: &Completions) -> anyhow::Result<()> {
             Wrote::Unchanged => "Already installed",
             _ => "Installed",
         };
-        println!("{action}: {}", installed.plan.path.display());
+        writeln!(out, "{action}: {}", installed.plan.path.display())?;
         installed.plan
     };
     if let Loading::Manual { line, file, .. } = &plan.loading {
-        println!("Add this to {file}:\n{line}");
+        writeln!(out, "Add this to {file}:\n{line}")?;
     }
     if let Some(note) = plan.note {
-        println!("Note: {note}");
+        writeln!(out, "Note: {note}")?;
     }
     Ok(())
 }

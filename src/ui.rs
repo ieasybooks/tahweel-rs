@@ -57,7 +57,7 @@ impl Ui {
 
     pub(crate) fn line(&self, text: impl AsRef<str>) {
         if self.multi.is_hidden() {
-            eprintln!("{}", text.as_ref());
+            let _ = writeln!(std::io::stderr().lock(), "{}", text.as_ref());
         } else {
             let _ = self.multi.println(text.as_ref());
         }

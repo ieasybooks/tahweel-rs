@@ -1100,3 +1100,35 @@ async fn skip_existing_never_counts_the_active_oauth_file_as_output() {
     assert!(dir.path().join("scan-2.json").is_file());
     assert!(tahweel_drive::OAuthToken::load(&token).is_ok());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_output_streams_preserve_exit_status_instead_of_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let full = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap()
+    };
+    let preview = isolated_command(dir.path())
+        .args(["completions", "bash", "--install", "--dry-run"])
+        .stdout(full())
+        .output()
+        .unwrap();
+    let setup = isolated_command(dir.path())
+        .args([
+            "scan.png",
+            "--recognizer",
+            "drive-service-account",
+            "--service-account",
+            "missing.json",
+        ])
+        .stderr(full())
+        .output()
+        .unwrap();
+    assert_eq!(
+        (preview.status.code(), setup.status.code()),
+        (Some(1), Some(1))
+    );
+}
