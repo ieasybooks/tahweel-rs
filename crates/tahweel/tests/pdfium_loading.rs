@@ -50,7 +50,7 @@ async fn an_explicit_missing_library_is_a_run_error_before_any_recognition() {
     let message = ErrorChain(&error).to_string();
     assert!(message.contains("release archive"));
     assert!(message.contains("--pdfium"));
-    assert!(message.contains("8111"));
+    assert!(message.contains("8206"));
     assert!(!dir.path().join("book.txt").exists());
 }
 

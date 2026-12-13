@@ -51,7 +51,7 @@ Cargo installations and library users obtain PDFium separately; Cargo builds nev
 
 ## Updating PDFium
 
-`.github/scripts/pdfium.py` pins [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F8111) to `chromium/8111`, with the SHA-256 of each of the five assets. CI uses it for the PDF tests and `release.yml` uses it for the archives, so both always get the same verified library. The bundled PDFium code and third-party notices have their own licenses; the package script's MIT license does not replace them.
+`.github/scripts/pdfium.py` pins [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F8206) to `chromium/8206`, with the SHA-256 of each of the five assets. CI uses it for the PDF tests and `release.yml` uses it for the archives, so both always get the same verified library. The bundled PDFium code and third-party notices have their own licenses; the package script's MIT license does not replace them.
 
 To update the pin, download the five new `pdfium-{linux-x64,linux-arm64,mac-arm64,mac-x64,win-x64}.tgz` assets, calculate each SHA-256, inspect their library paths and full notices directory, then update the version and all five hashes in the script together. Check compatibility with the core crate's `pdfium-render` API feature. Run the release workflow with publishing disabled, inspect all five archives and dependency/load-command requirements, and verify the core PDF tests ran against the extracted libraries. Recheck macOS and glibc minimums before changing the documented platform requirements.
 
@@ -65,6 +65,6 @@ mkdir -p target
 cargo about generate --locked --all-features --workspace --fail about.hbs --output-file target/THIRD-PARTY-LICENSES
 ```
 
-Mise uses the pinned cargo-binstall to install cargo-about from an upstream binary when available, and builds it from source otherwise (including Intel macOS, for which cargo-about 0.9.2 has no upstream binary).
+Mise uses the pinned cargo-binstall to install cargo-about from an upstream binary when available, and builds it from source otherwise (including Intel macOS, for which cargo-about 0.9.3 has no upstream binary).
 
 The template includes each crate's name, version, source download URL, and full license texts, preserving distinct copyright notices. CI checks the license lists and generates the file on every PR; the release workflow generates one file covering all target dependency graphs and copies it into every archive. Do not commit generated output. These archive notices do not automatically add a notice file to crates.io packages; keep any package-specific notices required for source distribution.

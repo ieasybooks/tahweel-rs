@@ -12,7 +12,7 @@ Or install with Cargo (Rust 1.99 or newer):
 cargo install tahweel-cli --locked
 ```
 
-Cargo installations need a [PDFium shared library](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F8111) for PDF inputs: put `libpdfium.so`, `libpdfium.dylib` or `pdfium.dll` beside `tahweel`, or pass `--pdfium PATH` (also `TAHWEEL_PDFIUM`). System library paths are also searched. Image inputs need no PDFium.
+Cargo installations need a [PDFium shared library](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F8206) for PDF inputs: put `libpdfium.so`, `libpdfium.dylib` or `pdfium.dll` beside `tahweel`, or pass `--pdfium PATH` (also `TAHWEEL_PDFIUM`). System library paths are also searched. Image inputs need no PDFium.
 
 ## Usage
 

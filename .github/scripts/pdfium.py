@@ -13,23 +13,23 @@ import urllib.request
 
 ASSETS = {
     "linux-x64": (
-        "bdc60126399f39fe768566a18d4be055a7b3681bc9e248e8a6656b4f6cae0aa2",
+        "d9a0530e58ba813240eb699ad47c1c699e4dd6f967941b4a76ca1e9e61f38d89",
         "lib/libpdfium.so",
     ),
     "linux-arm64": (
-        "042de247138f96341534cccf24ed21c2550a7245b936bb4a60d2340120000f05",
+        "f45c3e58b3d1a478533ac19fd8a508e19c6bb847a98de6b320c0e51b14628971",
         "lib/libpdfium.so",
     ),
     "mac-arm64": (
-        "46c674298c60123f1195c2a03c65ee08c4783c84874ce4f5b3a054abb3ecaf30",
+        "ff8b91a67548f723170700a4b6ca68d4facf40c12996b503f33b7a8b440fbc45",
         "lib/libpdfium.dylib",
     ),
     "mac-x64": (
-        "e7fece4693f65a7e47f84fa38099068d573d4dcbd46b1a3c8d2c26581c308466",
+        "db2e919b147fb3135ee7a8c4ee6266facf0639c29c15f4b057b13d57a0101122",
         "lib/libpdfium.dylib",
     ),
     "win-x64": (
-        "3452d11031050ec65e57f180215b57b9e6d465e3fbedafa8a77ad90885c7d23e",
+        "6b24b1d1247e2471ef90042546ec8500bffc3d6948b03c367bc148e87dd45489",
         "bin/pdfium.dll",
     ),
 }
@@ -42,10 +42,10 @@ def main():
     ]
     target = f"{system}-{arch}"
     digest, relative_library = ASSETS[target]
-    directory = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "tahweel-pdfium-8111"
+    directory = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "tahweel-pdfium-8206"
     directory.mkdir(parents=True, exist_ok=True)
-    print(f"Installing PDFium chromium/8111 for {target}; disk: {shutil.disk_usage(directory)}")
-    url = f"https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8111/pdfium-{target}.tgz"
+    print(f"Installing PDFium chromium/8206 for {target}; disk: {shutil.disk_usage(directory)}")
+    url = f"https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8206/pdfium-{target}.tgz"
     archive = directory / "pdfium.tgz"
     with urllib.request.urlopen(url, timeout=120) as response, archive.open("wb") as output:
         shutil.copyfileobj(response, output)

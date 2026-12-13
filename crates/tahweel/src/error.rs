@@ -21,7 +21,7 @@ pub enum Error {
     InvalidOptions(String),
     /// No compatible `PDFium` runtime library could be loaded.
     #[error(
-        "could not load PDFium; tried {attempted:?}; use the complete release archive, install the matching library from https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F8111 beside the executable, or pass its path with --pdfium"
+        "could not load PDFium; tried {attempted:?}; use the complete release archive, install the matching library from https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F8206 beside the executable, or pass its path with --pdfium"
     )]
     PdfiumUnavailable {
         /// Library paths and search locations attempted, in order.

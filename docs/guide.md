@@ -120,7 +120,7 @@ Start with 200 DPI. Try a higher value for small print and compare a few represe
 tahweel book.pdf --recognizer drive-oauth --dpi 250 -o trial
 ```
 
-PDFs need the PDFium shared library at runtime. [Release archives](https://github.com/ieasybooks/tahweel-rs/releases/latest) include the matching library beside the executable and its license notices. Keep them together after extraction. Cargo installations and library applications obtain PDFium separately; builds do not download it. The pinned library is from [pdfium-binaries chromium/8111](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F8111).
+PDFs need the PDFium shared library at runtime. [Release archives](https://github.com/ieasybooks/tahweel-rs/releases/latest) include the matching library beside the executable and its license notices. Keep them together after extraction. Cargo installations and library applications obtain PDFium separately; builds do not download it. The pinned library is from [pdfium-binaries chromium/8206](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F8206).
 
 An explicit `--pdfium PATH` selects the library file; `TAHWEEL_PDFIUM` supplies a default for that option. Without either, tahweel looks beside its executable for `libpdfium.so` on Linux, `libpdfium.dylib` on macOS, or `pdfium.dll` on Windows, then tries the system library search path. An invalid explicit path is reported without falling back. A loading failure stops the run with the attempted locations and installation instructions. Image-only runs need no PDFium.
 
