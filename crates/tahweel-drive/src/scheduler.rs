@@ -167,9 +167,7 @@ impl Scheduler {
     }
 
     pub(crate) fn hold(&self, index: usize, delay: Duration) -> Result<(), DriveError> {
-        let until = Instant::now()
-            .checked_add(delay)
-            .ok_or(DriveError::InvalidResponse("retry delay is out of range"))?;
+        let until = crate::request::retry_deadline(delay)?;
         let mut state = self.lock();
         state.lanes[index].held_until = state.lanes[index].held_until.max(until);
         drop(state);

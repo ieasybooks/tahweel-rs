@@ -78,6 +78,12 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
         .map(|at| at.duration_since(SystemTime::now()).unwrap_or_default())
 }
 
+pub(crate) fn retry_deadline(delay: Duration) -> Result<tokio::time::Instant, DriveError> {
+    tokio::time::Instant::now()
+        .checked_add(delay)
+        .ok_or(DriveError::InvalidResponse("retry delay is out of range"))
+}
+
 pub(crate) struct Retry {
     max_attempts: u32,
     base_delay: Duration,
@@ -146,7 +152,7 @@ pub(crate) async fn token_request(
         match send(request.try_clone().expect("token form body is cloneable")).await {
             Ok(bytes) => return Ok(bytes),
             Err(error) => match retry.delay(&error) {
-                Some(delay) => tokio::time::sleep(delay).await,
+                Some(delay) => tokio::time::sleep_until(retry_deadline(delay)?).await,
                 None if !error.is_retryable() => {
                     return Err(DriveError::Authentication(Box::new(error)));
                 }

@@ -1402,3 +1402,19 @@ async fn retry_after_still_holds_the_account_when_page_attempts_run_out() {
     r.recognize_page(&page()).await.unwrap();
     assert!(start.elapsed() >= Duration::from_secs(1));
 }
+
+#[tokio::test]
+async fn token_retry_rejects_an_unrepresentable_server_delay() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", u64::MAX.to_string()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let cfg = config(&server, &["one"]);
+    let result = tokio::time::timeout(Duration::from_secs(2), DriveRecognizer::new(cfg))
+        .await
+        .expect("an out-of-range deadline must not suspend startup");
+    assert!(matches!(result, Err(DriveError::InvalidResponse(_))));
+}

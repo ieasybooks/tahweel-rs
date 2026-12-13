@@ -236,7 +236,7 @@ impl Inner {
             {
                 self.scheduler.hold(account, hold)?;
             } else if let Some(delay) = delay {
-                tokio::time::sleep(delay).await;
+                tokio::time::sleep_until(request::retry_deadline(delay)?).await;
             }
             if delay.is_none() {
                 return Err(error);
