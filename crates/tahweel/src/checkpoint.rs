@@ -73,7 +73,7 @@ impl Checkpoint {
         std::fs::create_dir_all(directory)
             .map_err(|source| Error::io(format!("creating {}", directory.display()), source))?;
         let loaded = match std::fs::File::open(&path) {
-            Ok(file) => load(BufReader::new(file), pages).map_err(|source| {
+            Ok(file) => load(BufReader::new(file), &path, pages).map_err(|source| {
                 Error::io(format!("reading checkpoint {}", path.display()), source)
             })?,
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => None,
@@ -170,6 +170,7 @@ impl Checkpoint {
 
 fn load(
     mut reader: impl BufRead,
+    path: &Path,
     pages: usize,
 ) -> std::io::Result<Option<BTreeMap<usize, String>>> {
     let mut loaded = BTreeMap::new();
@@ -183,6 +184,14 @@ fn load(
         }
         // Repeated inputs can share a checkpoint; the latest recognized text wins.
         loaded.insert(record.page, record.text);
+        if !line.ends_with(b"\n") {
+            // A complete last record may have lost its delimiter during shutdown.
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)?
+                .write_all(b"\n")?;
+            break;
+        }
         line.clear();
     }
     Ok(Some(loaded))
@@ -191,6 +200,36 @@ fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn appending_after_a_missing_final_newline_preserves_both_pages() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("input.png");
+        std::fs::write(&input, b"source").unwrap();
+        let directory = root.path().join("checkpoints");
+        let access = Arc::default();
+        let open = || {
+            Checkpoint::open(
+                &directory,
+                &input,
+                &PageOptions::default(),
+                "fake",
+                2,
+                &access,
+            )
+            .unwrap()
+        };
+        let (checkpoint, _) = open();
+        std::fs::write(&checkpoint.path, br#"{"page":1,"text":"first"}"#).unwrap();
+        let (checkpoint, first) = open();
+        assert_eq!(first[&1], "first");
+        checkpoint.append(2, "second").await.unwrap();
+        let (_, resumed) = open();
+        assert_eq!(
+            resumed,
+            BTreeMap::from([(1, "first".into()), (2, "second".into())])
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn checkpoint_read_errors_do_not_trigger_truncation() {
