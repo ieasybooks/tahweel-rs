@@ -185,10 +185,16 @@ pub(super) fn plan(
                     discovered.push((document, reserved));
                 }
             }
-            Err(error) => failed_inputs.push(FailedInput {
-                input: input.clone(),
-                error: Arc::new(error),
-            }),
+            Err(error) => {
+                // Even an unrecognized explicit file can be another document's output.
+                if input.path().is_file() {
+                    let _ = layout.reserve_input(input.path());
+                }
+                failed_inputs.push(FailedInput {
+                    input: input.clone(),
+                    error: Arc::new(error),
+                });
+            }
         }
     }
     let mut states: Vec<_> = discovered

@@ -1063,3 +1063,25 @@ async fn unsupported_pdf_dimensions_fail_before_bitmap_allocation_or_recognition
             if matches!(source.as_ref(), Error::PageDimensions { .. })))
     );
 }
+
+#[tokio::test]
+async fn failed_explicit_inputs_cannot_be_replaced_by_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("notes.txt");
+    let page = dir.path().join("notes.png");
+    fs::write(&original, "original notes").unwrap();
+    image(&page, 20, 10);
+    let pipeline = Tahweel::builder(Fake::new(1))
+        .output(OutputWriter::new().formats([Format::Txt]))
+        .build();
+    let report = pipeline
+        .run([Input::from(page), Input::from(&original)], &NoProgress)
+        .await
+        .unwrap();
+    assert_eq!(report.failed_inputs.len(), 1);
+    assert_eq!(fs::read_to_string(&original).unwrap(), "original notes");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("notes-2.txt")).unwrap(),
+        "page width 20"
+    );
+}
