@@ -1345,3 +1345,34 @@ async fn transport_retries_stop_at_the_attempt_limit() {
         assert_eq!(server.await.unwrap().len(), 3);
     }
 }
+
+#[tokio::test]
+async fn startup_stops_on_a_cleanup_pagination_cycle_and_still_recognizes() {
+    let server = MockServer::start().await;
+    tokens(&server).await;
+    success(&server).await;
+    no_leftovers(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/drive/v3/files"))
+        .respond_with(|request: &Request| {
+            let next = if request
+                .url
+                .query_pairs()
+                .any(|(k, v)| k == "pageToken" && v == "a")
+            {
+                "b"
+            } else {
+                "a"
+            };
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"nextPageToken":next}))
+        })
+        // Bound the mock even if the client follows the cycle.
+        .up_to_n_times(4)
+        .expect(3)
+        .mount(&server)
+        .await;
+    let r = DriveRecognizer::new(config(&server, &["one"]))
+        .await
+        .unwrap();
+    assert_eq!(r.recognize_page(&page()).await.unwrap().text, "نص\nعربي");
+}

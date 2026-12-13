@@ -1,4 +1,4 @@
-use std::{fmt, sync::Arc};
+use std::{collections::HashSet, fmt, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -353,6 +353,7 @@ impl Inner {
              and createdTime < '{cutoff}' and trashed = false"
         );
         let mut page_token = None;
+        let mut seen = HashSet::new();
         loop {
             let mut request = self
                 .client
@@ -381,8 +382,11 @@ impl Inner {
                 }
             }
             page_token = page.next_page_token.filter(|token| !token.is_empty());
-            if page_token.is_none() {
+            let Some(token) = &page_token else {
                 return Ok(());
+            };
+            if !seen.insert(token.clone()) {
+                return Err(DriveError::InvalidResponse("repeated file list page token"));
             }
         }
     }
