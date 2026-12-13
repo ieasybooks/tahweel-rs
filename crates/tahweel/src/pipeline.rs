@@ -250,6 +250,7 @@ impl Tahweel {
         let rendered = producer.finish().await;
         collected?;
         rendered?;
+        // No suspension after retiring checkpoints until the caller owns the report.
         Ok(RunReport {
             documents: states.into_iter().map(DocumentState::into_report).collect(),
             failed_inputs,

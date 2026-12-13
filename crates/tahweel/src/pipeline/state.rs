@@ -163,11 +163,8 @@ impl DocumentState {
         });
         match written {
             Ok((pages, outputs)) => {
-                // Repeated inputs share a checkpoint. Delete it once every occurrence has
-                // written its outputs; failed or cancelled occurrences keep their saved pages.
-                if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
-                    && let Some(checkpoint) = &self.checkpoint
-                    && let Err(error) = checkpoint.remove().await
+                if !outputs.is_empty()
+                    && let Err(error) = self.retire_checkpoint()
                 {
                     self.fail(error, progress);
                     return;
@@ -183,10 +180,25 @@ impl DocumentState {
         }
     }
 
-    pub(super) fn into_report(self) -> DocumentReport {
+    fn retire_checkpoint(&self) -> Result<()> {
+        if let Some(checkpoint) = &self.checkpoint
+            && self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            checkpoint.remove()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn into_report(mut self) -> DocumentReport {
+        let status = self.status.take().unwrap_or(DocumentStatus::Cancelled);
+        // For memory-only conversions, the report is the first durable handoff.
+        if matches!(&status, DocumentStatus::Converted { outputs, .. } if outputs.is_empty()) {
+            // Cleanup cannot undo a completed handoff or discard its only copy.
+            let _ = self.retire_checkpoint();
+        }
         DocumentReport {
             document: self.document,
-            status: self.status.unwrap_or(DocumentStatus::Cancelled),
+            status,
         }
     }
 }

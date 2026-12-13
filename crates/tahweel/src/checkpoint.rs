@@ -83,18 +83,15 @@ impl Checkpoint {
         .await
     }
 
-    pub(crate) async fn remove(&self) -> Result<()> {
-        self.update("removing a checkpoint", |path| {
-            match std::fs::remove_file(path) {
-                Ok(()) => Ok(()),
-                Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(source) => Err(Error::io(
-                    format!("removing checkpoint {}", path.display()),
-                    source,
-                )),
-            }
-        })
-        .await
+    pub(crate) fn remove(&self) -> Result<()> {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(Error::io(
+                format!("removing checkpoint {}", self.path.display()),
+                source,
+            )),
+        }
     }
 
     async fn update(
@@ -335,8 +332,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn invalid_records_reset_the_entire_checkpoint() {
+    #[test]
+    fn invalid_records_reset_the_entire_checkpoint() {
         let root = tempfile::tempdir().unwrap();
         let input = root.path().join("input.png");
         std::fs::write(&input, b"source").unwrap();
@@ -357,7 +354,7 @@ mod tests {
             assert_eq!(texts, BTreeMap::new());
             assert_eq!(std::fs::read(&checkpoint.path).unwrap(), Vec::<u8>::new());
         }
-        checkpoint.remove().await.unwrap();
-        checkpoint.remove().await.unwrap();
+        checkpoint.remove().unwrap();
+        checkpoint.remove().unwrap();
     }
 }

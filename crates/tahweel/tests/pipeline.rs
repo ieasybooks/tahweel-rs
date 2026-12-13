@@ -1267,3 +1267,69 @@ fn aborting_a_run_retires_its_queued_output_write() {
     assert_eq!(fs::read_to_string(output).unwrap(), "replacement");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }
+
+#[tokio::test]
+async fn fatal_later_input_preserves_completed_memory_only_pages_for_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = images(dir.path(), 2);
+    let first_input = inputs[0].clone();
+    let checkpoints = dir.path().join("checkpoints");
+    let fake = Arc::new(Fake {
+        fatal_width: Some(21),
+        ..Fake::new(1)
+    });
+    let result = memory_pipeline(fake.clone())
+        .checkpoints(&checkpoints)
+        .build()
+        .run(inputs, &NoProgress)
+        .await;
+    assert!(matches!(result, Err(Error::Recognition { .. })));
+    assert_eq!(fake.completed.load(Ordering::SeqCst), 1);
+
+    let retry = Arc::new(Fake::new(1));
+    let report = memory_pipeline(retry.clone())
+        .checkpoints(&checkpoints)
+        .build()
+        .run([first_input], &NoProgress)
+        .await
+        .unwrap();
+    let DocumentStatus::Converted { pages, outputs } = &report.documents[0].status else {
+        panic!("first document was not recovered");
+    };
+    assert_eq!(pages, &["page width 20"]);
+    assert_eq!(outputs, &Vec::<std::path::PathBuf>::new());
+    assert_eq!(retry.starts.load(Ordering::SeqCst), 0);
+    // The failed second image still has its own empty checkpoint.
+    assert!(
+        fs::read_dir(checkpoints)
+            .unwrap()
+            .all(|entry| entry.unwrap().metadata().unwrap().len() == 0)
+    );
+}
+
+#[tokio::test]
+async fn memory_only_pages_survive_checkpoint_cleanup_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkpoints = dir.path().join("checkpoints");
+    let report = memory_pipeline(Arc::new(Fake::new(1)))
+        .checkpoints(&checkpoints)
+        .build()
+        .run(images(dir.path(), 1), &|event| {
+            if matches!(event, Event::DocumentFinished { .. }) {
+                let path = fs::read_dir(&checkpoints)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                fs::remove_file(&path).unwrap();
+                fs::create_dir(path).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    let DocumentStatus::Converted { pages, .. } = &report.documents[0].status else {
+        panic!("cleanup error discarded the completed text");
+    };
+    assert_eq!(pages, &["page width 20"]);
+}
