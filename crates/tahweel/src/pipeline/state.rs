@@ -64,11 +64,12 @@ impl DocumentState {
         }
     }
 
-    pub(super) fn started(
+    pub(super) async fn started(
         &mut self,
         pages: usize,
         texts: BTreeMap<usize, String>,
         checkpoint: Option<Checkpoint>,
+        writer: &OutputWriter,
         progress: &dyn Progress,
     ) {
         self.total = Some(pages);
@@ -79,6 +80,7 @@ impl DocumentState {
             pages,
             resumed: self.texts.len(),
         });
+        self.finish_if_ready(writer, progress).await;
     }
 
     pub(super) fn fail(&mut self, error: Error, progress: &dyn Progress) {
@@ -135,7 +137,7 @@ impl DocumentState {
         Ok(())
     }
 
-    pub(super) async fn finish_if_ready(&mut self, writer: &OutputWriter, progress: &dyn Progress) {
+    async fn finish_if_ready(&mut self, writer: &OutputWriter, progress: &dyn Progress) {
         if self.status.is_some() || self.total != Some(self.texts.len()) {
             return;
         }
