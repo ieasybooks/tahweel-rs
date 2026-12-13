@@ -1065,7 +1065,7 @@ async fn startup_cleanup_filters_old_tagged_files_and_follows_all_pages() {
         .and(path("/drive/v3/files"))
         .and(query_param(
             "fields",
-            "nextPageToken,files(id,appProperties)",
+            "nextPageToken,incompleteSearch,files(id,name,appProperties)",
         ))
         .and(header("authorization", "Bearer access"))
         .respond_with(|request: &Request| {
@@ -1304,6 +1304,7 @@ async fn closed_connections_and_truncated_bodies_are_retried_for_every_operation
             failure.clone(),
             transport::response(200, r#"{"files":[]}"#),
             failure.clone(),
+            transport::response(200, r#"{"files":[]}"#),
             transport::response(200, r#"{"id":"doc"}"#),
             failure.clone(),
             transport::response(200, "نص"),
@@ -1333,7 +1334,8 @@ async fn closed_connections_and_truncated_bodies_are_retried_for_every_operation
         assert_eq!(
             methods,
             [
-                "POST", "POST", "GET", "GET", "POST", "POST", "GET", "GET", "DELETE", "DELETE"
+                "POST", "POST", "GET", "GET", "POST", "GET", "POST", "GET", "GET", "DELETE",
+                "DELETE"
             ]
         );
     }
@@ -1630,4 +1632,134 @@ async fn startup_cleanup_never_deletes_a_live_upload() {
         !initial.iter().any(|r| r.method == "DELETE"),
         "startup deleted another live client's file"
     );
+}
+
+#[tokio::test]
+async fn lost_upload_response_recovers_the_committed_file_even_at_quota() {
+    for attempts in [2, 1] {
+        let server = MockServer::start().await;
+        tokens(&server).await;
+        let remote = Arc::new(Mutex::new(None::<serde_json::Value>));
+        let stored = remote.clone();
+        Mock::given(method("POST"))
+            .and(path("/upload/drive/v3/files"))
+            .respond_with(move |request: &Request| {
+                let mut slot = stored.lock().unwrap();
+                if slot.is_some() {
+                    return failure(403, "storageQuotaExceeded");
+                }
+                let mut file = upload_metadata(request);
+                file["id"] = serde_json::json!("doc");
+                *slot = Some(file);
+                uploaded().set_delay(Duration::from_secs(3))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .respond_with(move |request: &Request| {
+                let query = request.url.query_pairs().find(|(k, _)| k == "q").unwrap().1;
+                let files = match &*remote.lock().unwrap() {
+                    Some(file) if !query.contains("createdTime") => {
+                        let name = file["name"].as_str().unwrap();
+                        assert!(query.contains(&format!("name = '{name}'")));
+                        let mut unrelated = file.clone();
+                        unrelated["id"] = serde_json::json!("unrelated");
+                        unrelated["name"] = serde_json::json!("another-page");
+                        serde_json::json!([unrelated, file])
+                    }
+                    _ => serde_json::json!([]),
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"files":files}))
+            })
+            .mount(&server)
+            .await;
+        export_and_delete(&server).await;
+        let mut cfg = config(&server, &["one"]);
+        cfg.max_attempts = attempts;
+        cfg.request_timeout = Duration::from_millis(500);
+        let client = DriveRecognizer::new(cfg).await.unwrap();
+        assert_eq!(
+            client.recognize_page(&page()).await.unwrap().text,
+            "نص\nعربي"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/upload/drive/v3/files")
+                .count(),
+            1
+        );
+        let deleted: Vec<_> = requests
+            .iter()
+            .filter(|r| r.method == "DELETE")
+            .map(|r| r.url.path())
+            .collect();
+        assert_eq!(deleted, ["/drive/v3/files/doc"]);
+    }
+}
+
+#[tokio::test]
+async fn incomplete_search_cannot_authorize_repeating_a_create() {
+    let server = MockServer::start().await;
+    tokens(&server).await;
+    no_leftovers(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/upload/drive/v3/files"))
+        .respond_with(failure(503, "backendError"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/drive/v3/files"))
+        .and(|r: &Request| {
+            r.url
+                .query_pairs()
+                .any(|(k, v)| k == "q" && v.contains("name ="))
+        })
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"files":[], "incompleteSearch":true})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = DriveRecognizer::new(config(&server, &["one"]))
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.recognize_page(&page()).await,
+        Err(DriveError::InvalidResponse(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_rate_limited_upload_can_refresh_again_on_its_next_attempt() {
+    let server = MockServer::start().await;
+    no_leftovers(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(token("access", 3600))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let calls = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/upload/drive/v3/files"))
+        .respond_with(
+            move |_: &Request| match calls.fetch_add(1, Ordering::SeqCst) {
+                0 | 2 => ResponseTemplate::new(401),
+                1 => failure(429, "rateLimitExceeded"),
+                _ => uploaded(),
+            },
+        )
+        .expect(4)
+        .mount(&server)
+        .await;
+    export_and_delete(&server).await;
+    let client = DriveRecognizer::new(config(&server, &["one"]))
+        .await
+        .unwrap();
+    client.recognize_page(&page()).await.unwrap();
 }

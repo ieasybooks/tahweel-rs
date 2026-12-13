@@ -56,6 +56,7 @@ enum RequestKind {
     Upload,
     File,
     Cleanup,
+    Lookup,
 }
 
 impl fmt::Debug for DriveRecognizer {
@@ -186,12 +187,20 @@ impl Inner {
             .await;
             let error = match result {
                 Ok(bytes) => {
-                    self.scheduler.succeeded(account);
+                    // A lookup is part of the failed upload attempt.
+                    if kind != RequestKind::Lookup {
+                        self.scheduler.succeeded(account);
+                    }
                     return Ok(Some(bytes));
                 }
                 Err(error) => error,
             };
             self.scheduler.failed(account, &error);
+            if upload && error.is_retryable() {
+                // The create may have succeeded. Only the upload loop can decide
+                // whether issuing another POST is necessary.
+                return Err(error);
+            }
             if error.is_unauthorized() {
                 if rejected_generation.is_some() {
                     if remember_rejection {
@@ -207,7 +216,8 @@ impl Inner {
     }
 
     async fn upload(self: &Arc<Self>, page: &PageImage) -> Result<UploadedFile, DriveError> {
-        let (body, content_type) = multipart(page, self.owner.as_ref());
+        let name = format!("tahweel-{:032x}", rand::random::<u128>());
+        let (body, content_type) = multipart(page, self.owner.as_ref(), &name);
         let mut request = self
             .client
             .post(files_url(&self.config.upload_base, &[]))
@@ -219,11 +229,8 @@ impl Inner {
         }
         loop {
             let slot = self.scheduler.acquire().await?;
-            let bytes = match self
-                .request(slot.index, &request, RequestKind::Upload)
-                .await
-            {
-                Ok(Some(bytes)) => bytes,
+            let file = match self.create(slot.index, &request, &name).await {
+                Ok(Some(file)) => file,
                 Ok(None) => continue,
                 Err(error)
                     if matches!(self.config.auth, DriveAuth::ServiceAccounts(_))
@@ -239,13 +246,6 @@ impl Inner {
                 }
                 Err(error) => return Err(error),
             };
-            let file: DriveFile = serde_json::from_slice(&bytes)
-                .map_err(|_| DriveError::InvalidResponse("upload did not return a file ID"))?;
-            if file.id.is_empty() {
-                return Err(DriveError::InvalidResponse(
-                    "upload returned an empty file ID",
-                ));
-            }
             // No await between learning the file ID and installing the cleanup guard.
             return Ok(UploadedFile {
                 inner: self.clone(),
@@ -253,6 +253,72 @@ impl Inner {
                 id: file.id,
             });
         }
+    }
+
+    async fn create(
+        &self,
+        account: usize,
+        request: &RequestBuilder,
+        name: &str,
+    ) -> Result<Option<DriveFile>, DriveError> {
+        let mut retry = Retry::new(&self.config);
+        let mut uncertain = false;
+        loop {
+            let error = match self.request(account, request, RequestKind::Upload).await {
+                Ok(Some(bytes)) => {
+                    if let Ok(file) = serde_json::from_slice::<DriveFile>(&bytes)
+                        && !file.id.is_empty()
+                    {
+                        return Ok(Some(file));
+                    }
+                    DriveError::InvalidResponse("upload did not return a file ID")
+                }
+                Ok(None) => return Ok(None),
+                Err(error) => error,
+            };
+            let reconcile = match &error {
+                DriveError::Request(source) => !source.is_connect(),
+                DriveError::InvalidResponse(_) => true,
+                _ => error.is_overloaded() || (uncertain && error.is_storage_quota()),
+            };
+            let next = self.scheduler.next_attempt(account, &mut retry, error);
+            if reconcile {
+                uncertain = true;
+                if let Ok(earliest) = &next {
+                    self.scheduler.wait_ready(account, false, *earliest).await;
+                }
+                if let Some(file) = self.find_upload(account, name).await? {
+                    return Ok(Some(file));
+                }
+            }
+            if !self.scheduler.wait_ready(account, true, next?).await {
+                return Ok(None);
+            }
+        }
+    }
+
+    async fn find_upload(
+        &self,
+        account: usize,
+        name: &str,
+    ) -> Result<Option<DriveFile>, DriveError> {
+        let query = format!(
+            "name = '{name}' and appProperties has {{ key='{TAG_KEY}' and value='{TAG_VALUE}' }} and trashed = false"
+        );
+        let mut pages = FilePages::new(query);
+        while let Some(files) = pages.next(self, account, RequestKind::Lookup).await? {
+            for file in files {
+                if file.name.as_deref() == Some(name)
+                    && file.properties[TAG_KEY] == TAG_VALUE
+                    && file.properties[OWNER_KEY].as_str()
+                        == self.owner.as_ref().map(|o| o.id.as_str())
+                    && !file.id.is_empty()
+                {
+                    return Ok(Some(DriveFile { id: file.id }));
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn delete(&self, account: usize, id: &str, kind: RequestKind) -> bool {
@@ -302,20 +368,6 @@ impl Inner {
         owners: &[&String],
         deleted: &mut usize,
     ) -> Result<(), DriveError> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Page {
-            next_page_token: Option<String>,
-            #[serde(default)]
-            files: Vec<ListedFile>,
-        }
-        #[derive(Deserialize)]
-        struct ListedFile {
-            id: String,
-            #[serde(rename = "appProperties", default)]
-            properties: serde_json::Value,
-        }
-
         let scope = owners
             .iter()
             .map(|owner| format!("appProperties has {{ key='{OWNER_KEY}' and value='{owner}' }}"))
@@ -328,26 +380,9 @@ impl Inner {
             "appProperties has {{ key='{TAG_KEY}' and value='{TAG_VALUE}' }} \
              and ({scope}) and createdTime < '{cutoff}' and trashed = false"
         );
-        let mut page_token = None;
-        let mut seen = HashSet::new();
-        loop {
-            let mut request = self
-                .client
-                .get(files_url(&self.config.api_base, &[]))
-                .query(&[
-                    ("q", query.as_str()),
-                    ("fields", "nextPageToken,files(id,appProperties)"),
-                ]);
-            if let Some(token) = &page_token {
-                request = request.query(&[("pageToken", token)]);
-            }
-            let bytes = self
-                .request(account, &request, RequestKind::Cleanup)
-                .await?
-                .expect("only uploads can be skipped");
-            let page: Page = serde_json::from_slice(&bytes)
-                .map_err(|_| DriveError::InvalidResponse("invalid file list"))?;
-            for file in page.files {
+        let mut pages = FilePages::new(query);
+        while let Some(files) = pages.next(self, account, RequestKind::Cleanup).await? {
+            for file in files {
                 if file.properties[TAG_KEY] != TAG_VALUE {
                     continue;
                 }
@@ -366,14 +401,82 @@ impl Inner {
                     *deleted += 1;
                 }
             }
-            page_token = page.next_page_token.filter(|token| !token.is_empty());
-            let Some(token) = &page_token else {
-                return Ok(());
-            };
-            if !seen.insert(token.clone()) {
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct ListedFile {
+    id: String,
+    name: Option<String>,
+    #[serde(rename = "appProperties", default)]
+    properties: serde_json::Value,
+}
+
+struct FilePages {
+    query: String,
+    token: Option<String>,
+    seen: HashSet<String>,
+    done: bool,
+}
+
+impl FilePages {
+    fn new(query: String) -> Self {
+        Self {
+            query,
+            token: None,
+            seen: HashSet::new(),
+            done: false,
+        }
+    }
+
+    async fn next(
+        &mut self,
+        inner: &Inner,
+        account: usize,
+        kind: RequestKind,
+    ) -> Result<Option<Vec<ListedFile>>, DriveError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Page {
+            #[serde(default)]
+            incomplete_search: bool,
+            next_page_token: Option<String>,
+            #[serde(default)]
+            files: Vec<ListedFile>,
+        }
+        if self.done {
+            return Ok(None);
+        }
+        let mut request = inner
+            .client
+            .get(files_url(&inner.config.api_base, &[]))
+            .query(&[
+                ("q", self.query.as_str()),
+                (
+                    "fields",
+                    "nextPageToken,incompleteSearch,files(id,name,appProperties)",
+                ),
+            ]);
+        if let Some(token) = &self.token {
+            if !self.seen.insert(token.clone()) {
                 return Err(DriveError::InvalidResponse("repeated file list page token"));
             }
+            request = request.query(&[("pageToken", token)]);
         }
+        let bytes = inner
+            .request(account, &request, kind)
+            .await?
+            .expect("only uploads can be skipped");
+        let page: Page = serde_json::from_slice(&bytes)
+            .map_err(|_| DriveError::InvalidResponse("invalid file list"))?;
+        if page.incomplete_search {
+            return Err(DriveError::InvalidResponse("incomplete file search"));
+        }
+        self.token = page.next_page_token.filter(|t| !t.is_empty());
+        self.done = self.token.is_none();
+        Ok(Some(page.files))
     }
 }
 
@@ -434,9 +537,8 @@ impl Drop for UploadedFile {
     }
 }
 
-fn multipart(page: &PageImage, owner: Option<&Owner>) -> (Bytes, String) {
+fn multipart(page: &PageImage, owner: Option<&Owner>, name: &str) -> (Bytes, String) {
     let boundary = format!("tahweel-{:032x}", rand::random::<u128>());
-    let name = format!("tahweel-{:032x}", rand::random::<u128>());
     let mut metadata = serde_json::json!({
         "name": name,
         "mimeType": "application/vnd.google-apps.document",
