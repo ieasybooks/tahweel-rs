@@ -261,13 +261,26 @@ impl Tahweel {
             sender,
             slots: Arc::new(Semaphore::new(concurrency * 2)),
         };
-        let producer = tokio::task::spawn_blocking(move || source.run());
+        // A full page queue can block the producer until the collector finishes a
+        // checkpoint or output write. Leave the runtime's blocking pool free for those writes.
+        let runtime = tokio::runtime::Handle::current();
+        let producer = std::thread::Builder::new()
+            .spawn(move || {
+                let _runtime = runtime.enter();
+                source.run()
+            })
+            .map_err(|err| Error::io("starting the page producer", err))?;
         let collected = self
             .collect(receiver, &mut states, concurrency, &stop, progress)
             .await;
         // Closing the receiver releases a blocked send. Wait for any current render to finish.
         stop.cancel();
-        let source_result = producer.await.map_err(|source| Error::Task {
+        let source_result = tokio::task::spawn_blocking(move || match producer.join() {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        })
+        .await
+        .map_err(|source| Error::Task {
             context: "rendering pages".into(),
             source,
         })?;

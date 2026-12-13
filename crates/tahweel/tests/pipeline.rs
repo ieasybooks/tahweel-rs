@@ -1085,3 +1085,28 @@ async fn failed_explicit_inputs_cannot_be_replaced_by_outputs() {
         "page width 20"
     );
 }
+
+#[test]
+fn output_and_checkpoint_writes_progress_with_one_blocking_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = images(dir.path(), 8);
+    let pipeline = Tahweel::builder(Fake::new(1))
+        .output(OutputWriter::new().formats([Format::Txt]))
+        .checkpoints(dir.path().join("checkpoints"))
+        .build();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let result = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), pipeline.run(inputs, &NoProgress)).await
+    });
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    let report = result
+        .expect("page producer blocked output writers")
+        .unwrap();
+    assert_eq!(report.documents.len(), 8);
+    assert_eq!(report.failures(), 0);
+    assert!(dir.path().join("007.txt").is_file());
+}
