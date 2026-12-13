@@ -135,11 +135,24 @@ fn encode_opaque(
     options: &PageOptions,
     limit: Option<usize>,
 ) -> Result<PageImage> {
+    const JPEG_EDGE: u32 = u16::MAX as u32;
     image = match options.color {
         ColorMode::Grayscale => DynamicImage::ImageLuma8(image.into_luma8()),
         ColorMode::Color => DynamicImage::ImageRgb8(image.into_rgb8()),
     };
-    let page = encode_once(&image, options.encoding)?;
+    // Keep any PNG that fits. Only JPEG requires both dimensions to fit in u16.
+    let mut encoding = options.encoding;
+    if image.width().max(image.height()) > JPEG_EDGE {
+        if options.encoding == ImageEncoding::Png {
+            let png = encode_once(&image, ImageEncoding::Png)?;
+            if limit.is_none_or(|max| png.data.len() <= max) {
+                return Ok(png);
+            }
+            encoding = ImageEncoding::Jpeg { quality: 95 };
+        }
+        image = image.resize(JPEG_EDGE, JPEG_EDGE, FilterType::Triangle);
+    }
+    let page = encode_once(&image, encoding)?;
     let Some(limit) = limit else {
         return Ok(page);
     };
@@ -150,7 +163,7 @@ fn encode_opaque(
     drop(page);
     // Preserve dimensions first; never raise a caller's starting JPEG quality.
     for quality in [95, 85, 75, 60] {
-        if let ImageEncoding::Jpeg { quality: initial } = options.encoding
+        if let ImageEncoding::Jpeg { quality: initial } = encoding
             && quality >= initial
         {
             continue;

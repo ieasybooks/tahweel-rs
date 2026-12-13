@@ -1176,3 +1176,46 @@ async fn long_stems_fit_all_extensions_and_collision_suffixes_on_retry() {
     }
     assert_eq!(fake.starts.load(Ordering::SeqCst), 4);
 }
+
+#[tokio::test]
+async fn oversized_png_beyond_jpeg_dimensions_is_shrunk_before_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wide.png");
+    let width = u32::from(u16::MAX) + 1;
+    image::GrayImage::from_fn(width, 8, |x, y| {
+        image::Luma([(x
+            .wrapping_mul(2_654_435_761)
+            .wrapping_mul(x.wrapping_add(y)))
+        .to_le_bytes()[3]])
+    })
+    .save(&path)
+    .unwrap();
+    let mut options = PageOptions::default();
+    options.max_long_edge = None;
+    for (encoding, limit, format) in [
+        (ImageEncoding::Png, 1_000_000, ImageFormat::Png),
+        (ImageEncoding::Png, 12_000, ImageFormat::Jpeg),
+        (
+            ImageEncoding::Jpeg { quality: 90 },
+            12_000,
+            ImageFormat::Jpeg,
+        ),
+    ] {
+        options.encoding = encoding;
+        let mut fake = Fake::new(1);
+        fake.capture = true;
+        fake.limit = Some(limit);
+        let fake = Arc::new(fake);
+        let report = memory_pipeline(fake.clone())
+            .page_options(options.clone())
+            .build()
+            .run([Input::from(&path)], &NoProgress)
+            .await
+            .unwrap();
+        assert_eq!(report.failures(), 0, "{report:?}");
+        let seen = fake.seen.lock().unwrap();
+        assert_eq!(seen[0].format, format);
+        assert_eq!(seen[0].width == width, format == ImageFormat::Png);
+        assert!(seen[0].data.len() <= limit);
+    }
+}
