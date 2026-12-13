@@ -74,7 +74,8 @@ pub(crate) fn render_pdf(
     let bitmap = page.render_with_config(&config).map_err(pdf_error)?;
     let image = bitmap.as_image().map_err(pdf_error)?;
     drop(bitmap);
-    super::encode(image, options, limit)
+    // PDF dimensions already reflect the requested DPI.
+    super::prepare(image, None, options, limit)
 }
 
 #[expect(

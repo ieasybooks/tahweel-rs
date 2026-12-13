@@ -11,15 +11,15 @@ use crate::{Error, PageOptions, Result};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Checkpoint {
-    pub(crate) path: PathBuf,
+    path: PathBuf,
     access: Arc<Mutex<()>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Record {
+struct Record<T> {
     page: usize,
-    text: String,
+    text: T,
 }
 
 impl Checkpoint {
@@ -32,58 +32,17 @@ impl Checkpoint {
         pages: usize,
         access: &Arc<Mutex<()>>,
     ) -> Result<(Self, BTreeMap<usize, String>)> {
+        let key = checkpoint_key(input, options, label)?;
         // Repeated inputs can open this file while another occurrence appends a record.
         let _guard = access
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let context =
-            |source| Error::io(format!("reading metadata for {}", input.display()), source);
-        let canonical = dunce::canonicalize(input).map_err(context)?;
-        let metadata = std::fs::metadata(&canonical).map_err(context)?;
-        let modified = metadata.modified().map_err(context)?;
-        let mut hash = Sha256::new();
-        hash.update(b"tahweel-checkpoint-v1\0");
-        let path_bytes = canonical.as_os_str().as_encoded_bytes();
-        hash.update(path_bytes.len().to_le_bytes());
-        hash.update(path_bytes);
-        hash.update(metadata.len().to_le_bytes());
-        match modified.duration_since(UNIX_EPOCH) {
-            Ok(duration) => {
-                hash.update([0]);
-                hash.update(duration.as_nanos().to_le_bytes());
-            }
-            Err(error) => {
-                hash.update([1]);
-                hash.update(error.duration().as_nanos().to_le_bytes());
-            }
-        }
-        let options = serde_json::to_vec(options).map_err(|source| Error::Checkpoint {
-            context: "encoding checkpoint settings".into(),
-            source: source.into(),
-        })?;
-        hash.update(options.len().to_le_bytes());
-        hash.update(options);
-        hash.update(label.as_bytes());
-        let mut key = String::with_capacity(64);
-        for byte in hash.finalize() {
-            // String's fmt::Write implementation never returns an error.
-            write!(&mut key, "{byte:02x}").expect("formatting into a String cannot fail");
-        }
         let path = directory.join(format!("{key}.jsonl"));
         std::fs::create_dir_all(directory)
             .map_err(|source| Error::io(format!("creating {}", directory.display()), source))?;
-        let loaded = match std::fs::File::open(&path) {
-            Ok(file) => load(BufReader::new(file), &path, pages).map_err(|source| {
-                Error::io(format!("reading checkpoint {}", path.display()), source)
-            })?,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => None,
-            Err(source) => {
-                return Err(Error::io(
-                    format!("reading checkpoint {}", path.display()),
-                    source,
-                ));
-            }
-        };
+        let loaded = load(&path, pages).map_err(|source| {
+            Error::io(format!("reading checkpoint {}", path.display()), source)
+        })?;
         let texts = if let Some(texts) = loaded {
             texts
         } else {
@@ -102,81 +61,109 @@ impl Checkpoint {
     }
 
     pub(crate) async fn append(&self, page: usize, text: &str) -> Result<()> {
-        #[derive(serde::Serialize)]
-        struct Saved<'a> {
-            page: usize,
-            text: &'a str,
-        }
         let mut record =
-            serde_json::to_vec(&Saved { page, text }).map_err(|source| Error::Checkpoint {
+            serde_json::to_vec(&Record { page, text }).map_err(|source| Error::Checkpoint {
                 context: "encoding checkpoint page".into(),
                 source: source.into(),
             })?;
         record.push(b'\n');
-        let checkpoint = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _guard = checkpoint
-                .access
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let write = || -> std::io::Result<()> {
-                let mut file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&checkpoint.path)?;
-                file.write_all(&record)?;
-                file.flush()
-            };
-            write().map_err(|source| {
-                Error::io(
-                    format!(
-                        "writing page {page} to checkpoint {}",
-                        checkpoint.path.display()
-                    ),
-                    source,
-                )
-            })
+        self.update("appending a checkpoint page", move |path| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .and_then(|mut file| file.write_all(&record))
+                .map_err(|source| {
+                    Error::io(
+                        format!("writing page {page} to checkpoint {}", path.display()),
+                        source,
+                    )
+                })
         })
         .await
-        .map_err(|source| Error::Task {
-            context: "appending a checkpoint page".into(),
-            source,
-        })?
     }
 
     pub(crate) async fn remove(&self) -> Result<()> {
-        let checkpoint = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _guard = checkpoint
-                .access
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match std::fs::remove_file(&checkpoint.path) {
+        self.update("removing a checkpoint", |path| {
+            match std::fs::remove_file(path) {
                 Ok(()) => Ok(()),
                 Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(source) => Err(Error::io(
-                    format!("removing checkpoint {}", checkpoint.path.display()),
+                    format!("removing checkpoint {}", path.display()),
                     source,
                 )),
             }
         })
         .await
+    }
+
+    async fn update(
+        &self,
+        context: &'static str,
+        operation: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let checkpoint = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = checkpoint
+                .access
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            operation(&checkpoint.path)
+        })
+        .await
         .map_err(|source| Error::Task {
-            context: "removing a checkpoint".into(),
+            context: context.into(),
             source,
         })?
     }
 }
 
-fn load(
-    mut reader: impl BufRead,
-    path: &Path,
-    pages: usize,
-) -> std::io::Result<Option<BTreeMap<usize, String>>> {
+fn checkpoint_key(input: &Path, options: &PageOptions, label: &str) -> Result<String> {
+    let context = |source| Error::io(format!("reading metadata for {}", input.display()), source);
+    let canonical = dunce::canonicalize(input).map_err(context)?;
+    let metadata = std::fs::metadata(&canonical).map_err(context)?;
+    let modified = metadata.modified().map_err(context)?;
+    let mut hash = Sha256::new();
+    hash.update(b"tahweel-checkpoint-v1\0");
+    let path_bytes = canonical.as_os_str().as_encoded_bytes();
+    hash.update(path_bytes.len().to_le_bytes());
+    hash.update(path_bytes);
+    hash.update(metadata.len().to_le_bytes());
+    match modified.duration_since(UNIX_EPOCH) {
+        Ok(duration) => {
+            hash.update([0]);
+            hash.update(duration.as_nanos().to_le_bytes());
+        }
+        Err(error) => {
+            hash.update([1]);
+            hash.update(error.duration().as_nanos().to_le_bytes());
+        }
+    }
+    let options = serde_json::to_vec(options).map_err(|source| Error::Checkpoint {
+        context: "encoding checkpoint settings".into(),
+        source: source.into(),
+    })?;
+    hash.update(options.len().to_le_bytes());
+    hash.update(options);
+    hash.update(label.as_bytes());
+    let mut key = String::with_capacity(64);
+    for byte in hash.finalize() {
+        // String's fmt::Write implementation never returns an error.
+        write!(&mut key, "{byte:02x}").expect("formatting into a String cannot fail");
+    }
+    Ok(key)
+}
+
+fn load(path: &Path, pages: usize) -> std::io::Result<Option<BTreeMap<usize, String>>> {
+    let mut reader = match std::fs::File::open(path) {
+        Ok(file) => BufReader::new(file),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(source),
+    };
     let mut loaded = BTreeMap::new();
     let mut line = Vec::new();
     while reader.read_until(b'\n', &mut line)? != 0 {
-        let Ok(record) = serde_json::from_slice::<Record>(&line) else {
+        let Ok(record) = serde_json::from_slice::<Record<String>>(&line) else {
             return Ok(None);
         };
         if record.page == 0 || record.page > pages {
