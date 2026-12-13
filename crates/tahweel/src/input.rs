@@ -56,29 +56,26 @@ impl Input {
                         continue;
                     }
                     directories.push(path);
-                } else if let Some(kind) = extension_kind(&path) {
-                    let is_file = if file_type.is_symlink() {
-                        match fs::metadata(&path) {
-                            Ok(target) => target.is_file(),
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                            Err(error) => {
-                                return Err(Error::io(
-                                    format!("reading {}", path.display()),
-                                    error,
-                                ));
-                            }
-                        }
-                    } else {
-                        file_type.is_file()
-                    };
-                    if is_file {
-                        documents.push(Document::new(&path, kind));
-                    }
+                } else if let Some(kind) = extension_kind(&path)
+                    && is_input_file(&path, file_type)?
+                {
+                    documents.push(Document::new(&path, kind));
                 }
             }
         }
         documents.sort_by(|left, right| left.path.cmp(&right.path));
         Ok(documents)
+    }
+}
+
+fn is_input_file(path: &Path, file_type: fs::FileType) -> Result<bool> {
+    if !file_type.is_symlink() {
+        return Ok(file_type.is_file());
+    }
+    match fs::metadata(path) {
+        Ok(target) => Ok(target.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(Error::io(format!("reading {}", path.display()), error)),
     }
 }
 
