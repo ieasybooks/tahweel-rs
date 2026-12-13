@@ -149,7 +149,7 @@ impl OutputWriter {
         self.stage(dir, name, pages)?.publish()
     }
 
-    pub(crate) fn stage(&self, dir: &Path, name: &str, pages: &[String]) -> Result<StagedOutput> {
+    fn stage(&self, dir: &Path, name: &str, pages: &[String]) -> Result<StagedOutput> {
         if self.formats.is_empty() {
             return Ok(StagedOutput(Vec::new()));
         }
@@ -172,10 +172,10 @@ impl OutputWriter {
     }
 }
 
-pub(crate) struct StagedOutput(Vec<(tempfile::NamedTempFile, PathBuf)>);
+struct StagedOutput(Vec<(tempfile::NamedTempFile, PathBuf)>);
 
 impl StagedOutput {
-    pub(crate) fn publish(self) -> Result<Vec<PathBuf>> {
+    fn publish(self) -> Result<Vec<PathBuf>> {
         let mut paths = Vec::with_capacity(self.0.len());
         for (temporary, path) in self.0 {
             temporary

@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use super::OutputWriter;
 use crate::{Document, Input};
@@ -30,20 +31,38 @@ impl OutputMode {
 
 /// One document's output directory and reserved name.
 pub(crate) struct Target {
-    pub(crate) dir: PathBuf,
+    dir: PathBuf,
+    writer: Arc<OutputWriter>,
     pub(crate) name: String,
 }
 
 impl Target {
-    pub(crate) fn exists(&self, writer: &OutputWriter) -> bool {
-        writer.exists(&self.dir, &self.name)
+    pub(crate) fn exists(&self) -> bool {
+        self.writer.exists(&self.dir, &self.name)
+    }
+
+    pub(crate) async fn write(self, pages: Vec<String>) -> Result<(Vec<String>, Vec<PathBuf>)> {
+        if self.writer.formats.is_empty() {
+            return Ok((pages, Vec::new()));
+        }
+        let (pages, staged) = tokio::task::spawn_blocking(move || {
+            let staged = self.writer.stage(&self.dir, &self.name, &pages)?;
+            Ok::<_, Error>((pages, staged))
+        })
+        .await
+        .map_err(|source| Error::Task {
+            context: "writing outputs".into(),
+            source,
+        })??;
+        // A detached worker may finish staging. Only the live run can publish.
+        Ok((pages, staged.publish()?))
     }
 }
 
 /// Run-wide layout and reservations for output files and their parent directories.
 pub(crate) struct Layout {
     mode: OutputMode,
-    writer: OutputWriter,
+    writer: Arc<OutputWriter>,
     roots: Vec<Option<(PathBuf, PathBuf)>>,
     directories: HashSet<String>,
     reserved: HashSet<String>,
@@ -93,7 +112,7 @@ impl Layout {
         }
         Self {
             mode,
-            writer,
+            writer: Arc::new(writer),
             roots,
             directories,
             reserved: HashSet::new(),
@@ -149,7 +168,11 @@ impl Layout {
         self.reserved
             .extend(files(&name).iter().map(|path| path_key(path)));
         self.names.insert(path_key(&dir.join(&name)));
-        Target { dir, name }
+        Target {
+            dir,
+            name,
+            writer: self.writer.clone(),
+        }
     }
 
     /// Whether nothing in this run and no existing directory uses `path`.
@@ -271,11 +294,11 @@ mod tests {
         );
         assert_eq!(second.name, "BOOK-3");
         assert_eq!(layout.assign(&document, root.clone()).name, "book-4");
-        assert!(!first.exists(&writer));
+        assert!(!first.exists());
         writer
             .write(&first.dir, &first.name, &["text".into()])
             .unwrap();
-        assert!(first.exists(&writer));
+        assert!(first.exists());
         // Existing files retain their names, so skip_existing can find them on the next run.
         let mut next = Layout::new(OutputMode::Flat(dir.into()), writer, &[]);
         assert_eq!(next.assign(&document, root).name, "book");
