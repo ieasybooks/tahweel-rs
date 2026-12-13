@@ -123,6 +123,7 @@ fn prepare(
     options: &PageOptions,
     limit: Option<usize>,
 ) -> Result<PageImage> {
+    const JPEG_QUALITIES: [u8; 4] = [95, 85, 75, 60];
     const JPEG_EDGE: u32 = u16::MAX as u32;
     let mut image = on_white(image);
     if let Some(edge) = max_edge
@@ -134,34 +135,26 @@ fn prepare(
         ColorMode::Grayscale => DynamicImage::ImageLuma8(image.into_luma8()),
         ColorMode::Color => DynamicImage::ImageRgb8(image.into_rgb8()),
     };
-    // Keep any PNG that fits. Only JPEG requires both dimensions to fit in u16.
-    let mut encoding = options.encoding;
-    if image.width().max(image.height()) > JPEG_EDGE {
-        if options.encoding == ImageEncoding::Png {
-            let png = encode_once(&image, ImageEncoding::Png)?;
-            if limit.is_none_or(|max| png.data.len() <= max) {
-                return Ok(png);
+    let initial = match options.encoding {
+        ImageEncoding::Png => {
+            let page = encode_once(&image, ImageEncoding::Png)?;
+            if limit.is_none_or(|max| page.data.len() <= max) {
+                return Ok(page);
             }
-            encoding = ImageEncoding::Jpeg { quality: 95 };
+            JPEG_QUALITIES[0]
         }
+        ImageEncoding::Jpeg { quality } => quality,
+    };
+    if image.width().max(image.height()) > JPEG_EDGE {
         image = image.resize(JPEG_EDGE, JPEG_EDGE, FilterType::Triangle);
     }
-    let page = encode_once(&image, encoding)?;
-    let Some(limit) = limit else {
+    let page = encode_once(&image, ImageEncoding::Jpeg { quality: initial })?;
+    let Some(limit) = limit.filter(|&max| page.data.len() > max) else {
         return Ok(page);
     };
-    if page.data.len() <= limit {
-        return Ok(page);
-    }
     let mut bytes = page.data.len();
     drop(page);
-    // Preserve dimensions first; never raise a caller's starting JPEG quality.
-    for quality in [95, 85, 75, 60] {
-        if let ImageEncoding::Jpeg { quality: initial } = encoding
-            && quality >= initial
-        {
-            continue;
-        }
+    for quality in JPEG_QUALITIES.into_iter().filter(|&q| q < initial) {
         let page = encode_once(&image, ImageEncoding::Jpeg { quality })?;
         if page.data.len() <= limit {
             return Ok(page);
