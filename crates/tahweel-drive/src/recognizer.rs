@@ -165,9 +165,10 @@ impl Inner {
         let remember_rejection = kind != RequestKind::Cleanup;
         let mut retry = Retry::new(&self.config);
         let mut refreshed = false;
+        let upload = kind == RequestKind::Upload;
+        let mut earliest = tokio::time::Instant::now();
         loop {
-            self.scheduler.wait_hold(account).await;
-            if kind == RequestKind::Upload && !self.scheduler.enabled(account) {
+            if !self.scheduler.wait_ready(account, upload, earliest).await {
                 return Ok(None);
             }
             let token = match credential
@@ -184,7 +185,9 @@ impl Inner {
                 }
             };
             // A page using the previous token may have placed a hold during refresh.
-            self.scheduler.wait_hold(account).await;
+            if !self.scheduler.wait_ready(account, upload, earliest).await {
+                return Ok(None);
+            }
             let result = request::send(
                 request
                     .try_clone()
@@ -236,7 +239,7 @@ impl Inner {
             {
                 self.scheduler.hold(account, hold)?;
             } else if let Some(delay) = delay {
-                tokio::time::sleep_until(request::retry_deadline(delay)?).await;
+                earliest = request::retry_deadline(delay)?;
             }
             if delay.is_none() {
                 return Err(error);

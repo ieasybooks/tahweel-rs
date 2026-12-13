@@ -1452,3 +1452,35 @@ async fn partial_export_is_never_reported_as_a_complete_page() {
         Err(DriveError::InvalidResponse(_))
     ));
 }
+
+#[tokio::test]
+async fn disabling_an_account_releases_uploads_waiting_for_its_retry_after() {
+    let server = MockServer::start().await;
+    no_leftovers(&server).await;
+    tokens(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/upload/drive/v3/files"))
+        .respond_with(failure(403, "storageQuotaExceeded").set_delay(Duration::from_millis(100)))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/upload/drive/v3/files"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "60"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let r = DriveRecognizer::new(config(&server, &["one"]))
+        .await
+        .unwrap();
+    let image = page();
+    let (a, b) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(r.recognize_page(&image), r.recognize_page(&image))
+    })
+    .await
+    .expect("neither upload can retry on the disabled account");
+    assert!(matches!(a, Err(DriveError::NoAccounts)));
+    assert!(matches!(b, Err(DriveError::NoAccounts)));
+}
