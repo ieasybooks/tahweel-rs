@@ -164,26 +164,27 @@ impl Inner {
         let credential = &self.credentials[account];
         let remember_rejection = kind != RequestKind::Cleanup;
         let mut retry = Retry::new(&self.config);
-        let mut refreshed = false;
+        let mut rejected_generation = None;
         let upload = kind == RequestKind::Upload;
         let mut earliest = tokio::time::Instant::now();
         loop {
             if !self.scheduler.wait_ready(account, upload, earliest).await {
                 return Ok(None);
             }
-            let token = match credential
-                .token(&self.client, &self.config, None, remember_rejection)
+            let token = credential
+                .token(
+                    &self.client,
+                    &self.config,
+                    rejected_generation,
+                    remember_rejection,
+                )
                 .await
-            {
-                Ok(token) => token,
-                Err(error) => {
-                    self.scheduler.failed(account, &error);
+                .inspect_err(|error| {
+                    self.scheduler.failed(account, error);
                     if remember_rejection && error.is_run_level() {
                         self.scheduler.reject_credentials();
                     }
-                    return Err(error);
-                }
-            };
+                })?;
             // A page using the previous token may have placed a hold during refresh.
             if !self.scheduler.wait_ready(account, upload, earliest).await {
                 return Ok(None);
@@ -204,45 +205,15 @@ impl Inner {
             };
             self.scheduler.failed(account, &error);
             if error.is_unauthorized() {
-                if refreshed {
+                if rejected_generation.is_some() {
                     if remember_rejection {
                         self.scheduler.reject_credentials();
                     }
                     return Err(DriveError::Authentication(Box::new(error)));
                 }
-                if let Err(error) = credential
-                    .token(
-                        &self.client,
-                        &self.config,
-                        Some(token.generation),
-                        remember_rejection,
-                    )
-                    .await
-                {
-                    self.scheduler.failed(account, &error);
-                    if remember_rejection && error.is_run_level() {
-                        self.scheduler.reject_credentials();
-                    }
-                    return Err(error);
-                }
-                refreshed = true;
-                continue;
-            }
-            if !error.is_retryable() {
-                return Err(error);
-            }
-            let delay = retry.delay(&error);
-            // Retry-After applies to the account even on this operation's last attempt.
-            if let Some(hold) = error
-                .retry_after()
-                .or(delay.filter(|_| error.is_rate_limited()))
-            {
-                self.scheduler.hold(account, hold)?;
-            } else if let Some(delay) = delay {
-                earliest = request::retry_deadline(delay)?;
-            }
-            if delay.is_none() {
-                return Err(error);
+                rejected_generation = Some(token.generation);
+            } else {
+                earliest = self.scheduler.next_attempt(account, &mut retry, error)?;
             }
         }
     }
